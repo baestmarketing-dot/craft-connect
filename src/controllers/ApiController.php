@@ -140,7 +140,8 @@ class ApiController extends Controller
                 'sitemap_discover', 'footer_links',
                 'content_replace', 'section_test', 'ab_variant_split',
                 'ab_script_inject', 'tracker_inject', 'audit_fix', 'media_inventory',
-                'site_inventory', 'entry_sections',
+                'site_inventory', 'entry_sections', 'entry_section_write',
+                'entry_section_visibility', 'entry_section_reorder', 'template_page_build',
             ],
             'sections_ok' => [
                 'blog' => (bool)$this->sectionsService()->getSectionByHandle($settings->blogSectionHandle),
@@ -997,6 +998,219 @@ class ApiController extends Controller
         return $this->asJson($result);
     }
 
+    /** Section-Handle der automatisch angelegten, dedizierten Vorlagen-Section (siehe actionBuildTemplatePage). */
+    private const DEON_TEMPLATE_SECTION_HANDLE = 'deonTemplates';
+
+    /**
+     * POST /deon-ai/build-template-page — baut EINE Vorlagenseite mit den
+     * echten nativen Design-Bloecken der Site (demselben Matrix-/Neo-Feld,
+     * das z. B. die Startseite nutzt), damit /duplicate-page + POST
+     * /entry-sections (v0.18.0) danach echte, theme-treue Standort-/
+     * Leistungsseiten klonen koennen — statt nur das generische
+     * page.twig-Fallback-Template zu bespielen. Schliesst damit die zuletzt
+     * gefundene Luecke: auf frischen Sites gibt es i. d. R. noch KEINEN
+     * Entry mit echten Bloecken außer der Startseite selbst, und die ist als
+     * Single-Section keine sichere Kopiervorlage.
+     *
+     * Body: { source_entry_id: int, field_handle?: string, title?: string,
+     * force?: bool }. source_entry_id ist PFLICHT — kein serverseitiges
+     * Raten; der Worker kennt bereits per /site-inventory + /entry-sections,
+     * welcher Entry echte Bloecke hat (typischerweise die Startseite), und
+     * uebergibt bewusst genau den.
+     *
+     * Klont via duplicateElement() mit sectionId/typeId-Override auf eine
+     * dedizierte, automatisch angelegte Section ("deonTemplates") — dieselbe
+     * native, nicht-destruktive Craft-Klon-API, die auch /duplicate-page fuer
+     * den strukturellen 1:1-Klon nutzt (KEIN handgebautes Matrix/Neo-Block-
+     * Array, das versionsabhaengig fragil waere). duplicateElement() liest
+     * die Quelle nur, veraendert sie nie — die Startseite bleibt in jedem
+     * Fall unangetastet, auch falls der Section/Type-Override scheitert
+     * (dann bricht der Save mit Exception ab, sauber abgefangen).
+     *
+     * Idempotent: legt "deonTemplates" nur beim ersten Aufruf an und liefert
+     * ohne force=true den bereits vorhandenen Vorlagen-Entry zurueck statt
+     * Duplikate anzuhaeufen. Landet immer disabled — nie live sichtbar, rein
+     * als Kopiervorlage fuer den Worker gedacht.
+     */
+    public function actionBuildTemplatePage(): Response
+    {
+        $this->requireDeonKey();
+        if ($response = $this->checkPermission('page_create')) {
+            return $response;
+        }
+        $this->requirePostRequest();
+        $body = Craft::$app->getRequest()->getBodyParams();
+
+        $sourceId = (int)($body['source_entry_id'] ?? 0);
+        if ($sourceId <= 0) {
+            return $this->asJson(['ok' => false, 'error' => 'source_entry_id erforderlich'])->setStatusCode(400);
+        }
+        $source = Entry::find()->id($sourceId)->status(null)->one();
+        if (!$source) {
+            return $this->asJson(['ok' => false, 'error' => 'not_found', 'message' => 'Quell-Entry nicht gefunden'])->setStatusCode(404);
+        }
+
+        $force = !empty($body['force']);
+        $entriesService = $this->sectionsService();
+
+        // 1) Zu klonendes Feld bestimmen: entweder explizit uebergeben, oder
+        // das erste Matrix-/Neo-Feld im Field-Layout des Quell-Entrys
+        // (dieselbe Erkennung wie resolveEntrySections()).
+        $fieldHandle = trim((string)($body['field_handle'] ?? ''));
+        $field = null;
+        if ($fieldHandle !== '') {
+            $field = Craft::$app->getFields()->getFieldByHandle($fieldHandle);
+            if (!$field) {
+                return $this->asJson(['ok' => false, 'error' => 'field_handle_not_found', 'field_handle' => $fieldHandle])->setStatusCode(404);
+            }
+        } else {
+            $sourceLayout = $source->getFieldLayout();
+            if ($sourceLayout) {
+                foreach ($sourceLayout->getCustomFields() as $f) {
+                    if ($f instanceof MatrixField || $this->isNeoField($f)) {
+                        $field = $f;
+                        break;
+                    }
+                }
+            }
+            if (!$field) {
+                return $this->asJson(['ok' => false, 'error' => 'no_native_block_field', 'message' => 'Quell-Entry hat kein natives Matrix-/Neo-Feld'])->setStatusCode(422);
+            }
+            $fieldHandle = $field->handle;
+        }
+
+        // 2) Vorlagen-Section sicherstellen — idempotent, gleiches
+        // Transaktions-/Selbstheilungs-Muster wie createDeonSection() oben.
+        $templateSection = $entriesService->getSectionByHandle(self::DEON_TEMPLATE_SECTION_HANDLE);
+        $sectionCreated = false;
+        if (!$templateSection) {
+            $entryType = new EntryType();
+            $entryType->name = 'Deon Vorlage';
+            $entryType->handle = 'deonTemplate';
+            $entryType->hasTitleField = true;
+
+            $fieldLayout = new FieldLayout(['type' => Entry::class]);
+            $fieldLayout->setTabs([
+                ['name' => 'Content', 'elements' => [new CustomField($field)]],
+            ]);
+            $entryType->setFieldLayout($fieldLayout);
+
+            $db = Craft::$app->getDb();
+            $transaction = $db->beginTransaction();
+            try {
+                if (!$entriesService->saveEntryType($entryType)) {
+                    $transaction->rollBack();
+                    return $this->asJson(['ok' => false, 'error' => 'template_entry_type_save_failed', 'details' => $entryType->getErrors()])->setStatusCode(500);
+                }
+                $siteSettingsList = [];
+                foreach (Craft::$app->getSites()->getAllSites() as $s) {
+                    $siteSettingsList[] = new Section_SiteSettings([
+                        'siteId' => $s->id,
+                        'enabledByDefault' => false,
+                        'hasUrls' => true,
+                        'uriFormat' => 'deon-vorlagen/{slug}',
+                        'template' => null,
+                    ]);
+                }
+                $templateSection = new Section();
+                $templateSection->name = 'Deon Vorlagen';
+                $templateSection->handle = self::DEON_TEMPLATE_SECTION_HANDLE;
+                $templateSection->type = Section::TYPE_CHANNEL;
+                $templateSection->setEntryTypes([$entryType]);
+                $templateSection->setSiteSettings($siteSettingsList);
+                if (!$entriesService->saveSection($templateSection)) {
+                    $transaction->rollBack();
+                    return $this->asJson(['ok' => false, 'error' => 'template_section_save_failed', 'details' => $templateSection->getErrors()])->setStatusCode(500);
+                }
+                $transaction->commit();
+                $sectionCreated = true;
+            } catch (\Throwable $e) {
+                $transaction->rollBack();
+                return $this->asJson(['ok' => false, 'error' => 'template_section_exception', 'message' => $e->getMessage()])->setStatusCode(500);
+            }
+        }
+
+        $targetEntryType = $templateSection->getEntryTypes()[0] ?? null;
+        if (!$targetEntryType) {
+            return $this->asJson(['ok' => false, 'error' => 'template_entry_type_missing'])->setStatusCode(500);
+        }
+
+        // Section existierte bereits, hat das angeforderte Feld aber nicht
+        // (z. B. anderes field_handle als beim ersten Aufruf) — bewusst KEIN
+        // stillschweigendes Nachruesten des Field-Layouts bei jedem Call,
+        // sondern klarer Fehler zur manuellen Entscheidung.
+        $hasField = false;
+        $existingLayout = $targetEntryType->getFieldLayout();
+        if ($existingLayout) {
+            foreach ($existingLayout->getCustomFields() as $f) {
+                if ($f->handle === $fieldHandle) {
+                    $hasField = true;
+                    break;
+                }
+            }
+        }
+        if (!$hasField) {
+            return $this->asJson([
+                'ok' => false,
+                'error' => 'template_section_field_mismatch',
+                'message' => 'Die Vorlagen-Section "' . self::DEON_TEMPLATE_SECTION_HANDLE . '" existiert bereits, ihr Entry-Type hat das Feld "' . $fieldHandle . '" aber nicht.',
+            ])->setStatusCode(409);
+        }
+
+        // 3) Idempotenz: ohne force den aeltesten bereits vorhandenen
+        // Vorlagen-Entry zurueckgeben statt bei jedem Aufruf ein neues
+        // Duplikat anzulegen.
+        if (!$force) {
+            $existing = Entry::find()->sectionId($templateSection->id)->status(null)->orderBy(['dateCreated' => SORT_ASC])->one();
+            if ($existing) {
+                return $this->asJson([
+                    'ok' => true,
+                    'created' => false,
+                    'section_created' => $sectionCreated,
+                    'entry_id' => $existing->id,
+                    'section_handle' => $templateSection->handle,
+                    'entry_type_handle' => $targetEntryType->handle,
+                    'field_handle' => $fieldHandle,
+                    'plugin_version' => Plugin::getInstance()->getVersion(),
+                ]);
+            }
+        }
+
+        // 4) Klonen — dieselbe native, nicht-destruktive Craft-Klon-API wie
+        // /duplicate-page, nur mit sectionId/typeId-Override auf die
+        // Vorlagen-Section. Liest die Quelle nur; veraendert sie nie.
+        $title = trim((string)($body['title'] ?? '')) ?: ('Vorlage: ' . $source->title);
+        try {
+            $clone = Craft::$app->getElements()->duplicateElement($source, [
+                'sectionId' => $templateSection->id,
+                'typeId' => $targetEntryType->id,
+                'title' => mb_substr($title, 0, 255),
+                'slug' => null,
+                'enabled' => false,
+            ]);
+        } catch (\Throwable $e) {
+            return $this->asJson(['ok' => false, 'error' => 'template_clone_failed', 'message' => $e->getMessage()])->setStatusCode(500);
+        }
+
+        $this->logChange('entry', (string)$clone->id, null, [
+            'title' => $clone->title,
+            'sectionHandle' => $templateSection->handle,
+            'sourceEntryId' => $source->id,
+            'fieldHandle' => $fieldHandle,
+        ], 'build-template-page von #' . $source->id);
+
+        return $this->asJson([
+            'ok' => true,
+            'created' => true,
+            'section_created' => $sectionCreated,
+            'entry_id' => $clone->id,
+            'section_handle' => $templateSection->handle,
+            'entry_type_handle' => $targetEntryType->handle,
+            'field_handle' => $fieldHandle,
+            'plugin_version' => Plugin::getInstance()->getVersion(),
+        ]);
+    }
+
     /** CKEditor, falls installiert, sonst Redactor, sonst PlainText (multiline) — in dieser Reihenfolge. */
     private function createDeonBodyField(): \craft\base\FieldInterface
     {
@@ -1597,8 +1811,12 @@ TWIG;
 
         $body = Craft::$app->getRequest()->getBodyParams();
         $patches = is_array($body['patches'] ?? null) ? $body['patches'] : [];
-        if (empty($patches)) {
-            return $this->asJson(['ok' => false, 'error' => 'patches[] erforderlich'])->setStatusCode(400);
+        // v0.20.0: reorder{} ist optional und unabhängig von patches[] nutzbar — ein Aufruf darf
+        // NUR umsortieren (z. B. beim Umbau einer geklonten Vorlagenseite), ohne dass patches[]
+        // Pflicht wird.
+        $reorderReq = is_array($body['reorder'] ?? null) ? $body['reorder'] : null;
+        if (empty($patches) && $reorderReq === null) {
+            return $this->asJson(['ok' => false, 'error' => 'patches[] oder reorder{} erforderlich'])->setStatusCode(400);
         }
         // Batch-Obergrenze — analog zu SECTION_READER_MAX_BLOCKS, gegen versehentliche/böswillige Massen-Writes.
         $patches = array_slice($patches, 0, 50);
@@ -1620,13 +1838,29 @@ TWIG;
                 continue;
             }
             $fieldHandle = (string)($patch['field_handle'] ?? '');
+            // v0.20.0: op steuert, WAS mit dem Zielblock passiert. "set" (Default, unverändertes
+            // Verhalten aller Aufrufer <v0.20.0) schreibt einen Textwert. "disable"/"enable" sind
+            // die "Sektion aus der kopierten Seite rausnehmen"-Operation aus der Copy-&-Rebuild-
+            // Vision — bewusst NICHT als Hard-Delete umgesetzt (Element bleibt erhalten, nur
+            // enabled=false — reversibel über "enable", nichts geht verloren, konsistent mit dem
+            // Rest des Plugins, das nie destruktiv löscht).
+            $op = (string)($patch['op'] ?? 'set');
             $subField = (string)($patch['field'] ?? '');
             $value = $patch['value'] ?? null;
             $blockId = isset($patch['block_id']) ? (int)$patch['block_id'] : 0;
             $blockIndex = isset($patch['block_index']) ? (int)$patch['block_index'] : null;
 
-            if ($fieldHandle === '' || $subField === '' || !is_string($value)) {
-                $errors[] = ['index' => $i, 'error' => 'field_handle, field und value (string) erforderlich'];
+            if (!in_array($op, ['set', 'disable', 'enable'], true)) {
+                $errors[] = ['index' => $i, 'error' => 'unknown_op', 'op' => $op];
+                continue;
+            }
+            if ($op === 'set') {
+                if ($fieldHandle === '' || $subField === '' || !is_string($value)) {
+                    $errors[] = ['index' => $i, 'error' => 'field_handle, field und value (string) erforderlich'];
+                    continue;
+                }
+            } elseif ($fieldHandle === '') {
+                $errors[] = ['index' => $i, 'error' => 'field_handle erforderlich'];
                 continue;
             }
             $topField = $topFields[$fieldHandle] ?? null;
@@ -1638,8 +1872,10 @@ TWIG;
             }
 
             try {
-                $blockQuery = $entry->getFieldValue($fieldHandle);
-                $blocks = (is_object($blockQuery) && method_exists($blockQuery, 'all')) ? $blockQuery->all() : [];
+                // v0.20.1: blockQueryAll() statt ->all() — ohne status(null) wäre op:"enable"
+                // strukturell unmöglich (ein deaktivierter Block kommt in der Default-Query
+                // nicht zurück -> block_not_found). Siehe Docblock von blockQueryAll().
+                $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
             } catch (\Throwable $e) {
                 $errors[] = ['index' => $i, 'error' => 'block_query_failed', 'field_handle' => $fieldHandle];
                 continue;
@@ -1662,6 +1898,35 @@ TWIG;
                 continue;
             }
 
+            if ($op === 'disable' || $op === 'enable') {
+                $newEnabled = ($op === 'enable');
+                $beforeEnabled = (bool)($target->enabled ?? true);
+                $target->enabled = $newEnabled;
+                if (!Craft::$app->getElements()->saveElement($target)) {
+                    $errors[] = ['index' => $i, 'error' => 'save_failed', 'details' => $target->getErrors()];
+                    continue;
+                }
+                $realBlockId = (int)($target->id ?? $blockId);
+                // WICHTIG: eigener targetType statt "entry-section" — rollbackEntrySection()
+                // erwartet im 4. Key-Segment IMMER einen echten Custom-Field-Handle (siehe deren
+                // Docblock) und würde bei ":enabled" versuchen, ein Feld namens "enabled" zu
+                // setzen. Eigener Rollback-Pfad (rollbackEntrySectionEnabled()) vermeidet das.
+                $this->logChange(
+                    'entry-section-enabled',
+                    $id . ':' . $fieldHandle . ':' . $realBlockId,
+                    ['value' => $beforeEnabled],
+                    ['value' => $newEnabled],
+                    'entry-sections-patch-' . $op
+                );
+                $applied[] = [
+                    'field_handle' => $fieldHandle,
+                    'block_id' => $realBlockId,
+                    'op' => $op,
+                ];
+                continue;
+            }
+
+            // op === "set" — unveränderte Text-Patch-Logik aus v0.18.0.
             try {
                 $blockLayout = $target->getFieldLayout();
                 $blockField = null;
@@ -1712,13 +1977,135 @@ TWIG;
             ];
         }
 
+        $reorderResult = null;
+        if ($reorderReq !== null) {
+            $reorderResult = $this->applyBlockReorder($entry, $topFields, $reorderReq);
+            if (!empty($reorderResult['error'])) {
+                $errors[] = ['index' => 'reorder', 'error' => $reorderResult['error']];
+            }
+        }
+
         return $this->asJson([
-            'ok' => !empty($applied),
+            'ok' => !empty($applied) || !empty($reorderResult['ok']),
             'applied' => $applied,
             'applied_count' => count($applied),
+            'reorder' => $reorderResult,
             'errors' => $errors,
             'plugin_version' => Plugin::getInstance()->getVersion(),
         ]);
+    }
+
+    /**
+     * v0.20.0 — "Sektionen umstrukturieren"-Teil der Copy-&-Rebuild-Vision: bringt die Blöcke
+     * EINES Matrix-/Neo-Feldes in eine neu vorgegebene Reihenfolge. Body-Form:
+     * { "field_handle": "heroSection", "block_ids": [123, 456, 789] }.
+     *
+     * v0.20.1 — KORRIGIERTES Wertformat. Der erste Wurf (v0.20.0) hat dem Feld ein Array
+     * instanziierter Entry-Objekte übergeben. Gegen den echten Craft-5.10.10-Quelltext geprüft
+     * ist das FALSCH und sogar gefährlich: Matrix::_normalizeValueInternal() reicht ein Array an
+     * _createEntriesFromSerializedData() weiter; dort landet ein Objekt-Array im Legacy-Zweig mit
+     * numerischen Schlüsseln 0,1,2…, die zu keiner echten Entry-ID passen, fällt damit in den
+     * "neuer Block"-Zweig, der ein $entryData['type'] verlangt — und wird per continue für JEDEN
+     * Block verworfen. Ergebnis: ein LEERES Set, das NestedElementManager::saveNestedElements()
+     * anschließend an deleteOtherNestedElements() übergibt — womit sämtliche Blöcke der Sektion
+     * GELÖSCHT würden. Echter Datenverlust, kein reiner Anzeigefehler.
+     *
+     * Korrekt ist das Delta-Format ['sortOrder' => [ids...]] mit reinen Integer-IDs und OHNE
+     * 'entries'-Key: dann ist $entryData === [], $forceSave === false, $saveAll === false, und
+     * Craft führt in saveNestedElements() nur ein reines UPDATE auf elements_owners.sortOrder aus
+     * — genau die gewünschte Semantik "nur umsortieren, nichts anfassen".
+     *
+     * Weil in sortOrder nicht gelistete Blöcke von deleteOtherNestedElements() entfernt würden,
+     * MUSS die Liste ALLE Blöcke des Feldes enthalten — auch deaktivierte. Deshalb wird die
+     * Blockliste über blockQueryAll() geholt (status(null), siehe Docblock dort). Blöcke, die
+     * block_ids NICHT erwähnt, werden an das Ende angehängt (in ihrer bisherigen relativen
+     * Reihenfolge) statt zu verschwinden — ein unvollständiges block_ids[] kann so keine Sektion
+     * versehentlich aus der Seite werfen (dafür gibt es op:"disable").
+     */
+    private function applyBlockReorder(Entry $entry, array $topFields, array $reorder): array
+    {
+        $fieldHandle = (string)($reorder['field_handle'] ?? '');
+        $blockIds = is_array($reorder['block_ids'] ?? null) ? array_values(array_map('intval', $reorder['block_ids'])) : [];
+        if ($fieldHandle === '' || empty($blockIds)) {
+            return ['ok' => false, 'error' => 'reorder_field_handle_und_block_ids_erforderlich'];
+        }
+        $topField = $topFields[$fieldHandle] ?? null;
+        if ($topField === null || (!$topField instanceof MatrixField && !$this->isNeoField($topField))) {
+            return ['ok' => false, 'error' => 'reorder_field_handle_not_matrix_or_neo', 'field_handle' => $fieldHandle];
+        }
+        if ($this->isNeoField($topField)) {
+            // Neo verschachtelt Kind-Blöcke strukturell anders (level/parentId) — das simple
+            // "Collection neu setzen"-Muster unten ist nur für Matrix (Craft-5-Nested-Entries)
+            // verifiziert genug, um es überhaupt anzubieten. Sauber ablehnen statt zu raten.
+            return ['ok' => false, 'error' => 'reorder_neo_not_supported', 'field_handle' => $fieldHandle];
+        }
+
+        try {
+            // v0.20.1: blockQueryAll() statt ->all(). Kritisch, nicht kosmetisch: deaktivierte
+            // Blöcke fehlen in der Default-Query, landeten damit nicht in der sortOrder-Liste —
+            // und Crafts deleteOtherNestedElements() würde sie beim Speichern LÖSCHEN.
+            $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'reorder_block_query_failed', 'field_handle' => $fieldHandle];
+        }
+        if (empty($blocks)) {
+            return ['ok' => false, 'error' => 'reorder_no_blocks', 'field_handle' => $fieldHandle];
+        }
+
+        $byId = [];
+        foreach ($blocks as $b) {
+            $byId[(int)($b->id ?? 0)] = $b;
+        }
+        $ordered = [];
+        $used = [];
+        foreach ($blockIds as $bid) {
+            if (isset($byId[$bid]) && !isset($used[$bid])) {
+                $ordered[] = $byId[$bid];
+                $used[$bid] = true;
+            }
+        }
+        if (empty($ordered)) {
+            return ['ok' => false, 'error' => 'reorder_no_matching_block_ids', 'field_handle' => $fieldHandle];
+        }
+        // Nicht erwähnte Blöcke unverändert ans Ende, in ursprünglicher Reihenfolge.
+        foreach ($blocks as $b) {
+            $bid = (int)($b->id ?? 0);
+            if (!isset($used[$bid])) {
+                $ordered[] = $b;
+                $used[$bid] = true;
+            }
+        }
+
+        $beforeOrder = array_map(static fn($b) => (int)($b->id ?? 0), $blocks);
+        $afterOrder = array_values(array_filter(
+            array_map(static fn($b) => (int)($b->id ?? 0), $ordered),
+            static fn($id) => $id > 0
+        ));
+        if (count($afterOrder) !== count($blocks)) {
+            // Sicherheitsnetz: wenn nicht jeder vorhandene Block eine verwertbare ID hat, würde
+            // ein Save mit unvollständiger sortOrder die fehlenden Blöcke löschen. Dann lieber
+            // gar nichts tun.
+            return ['ok' => false, 'error' => 'reorder_incomplete_block_ids', 'field_handle' => $fieldHandle];
+        }
+        try {
+            // v0.20.1: Delta-Format statt Objekt-Array — siehe Docblock oben. Reine Integer-IDs,
+            // kein 'entries'-Key => Craft macht ein sortOrder-Only-Update.
+            $entry->setFieldValue($fieldHandle, ['sortOrder' => $afterOrder]);
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'reorder_set_field_value_failed', 'message' => $e->getMessage()];
+        }
+        if (!Craft::$app->getElements()->saveElement($entry)) {
+            return ['ok' => false, 'error' => 'reorder_save_failed', 'details' => $entry->getErrors()];
+        }
+
+        $this->logChange(
+            'entry-section-order',
+            $entry->id . ':' . $fieldHandle,
+            ['order' => $beforeOrder],
+            ['order' => $afterOrder],
+            'entry-sections-reorder'
+        );
+        return ['ok' => true, 'field_handle' => $fieldHandle, 'order' => $afterOrder];
     }
 
     /**
@@ -2516,6 +2903,47 @@ TWIG;
     }
 
     /**
+     * v0.20.1 — EINZIGER erlaubter Weg, aus einem Matrix-/Neo-Feldwert die Blockliste zu holen.
+     *
+     * WARUM eine eigene Methode statt überall ->all(): Craft 5 baut den Feldwert eines
+     * Matrix-Feldes in Matrix::createEntryQuery() als ganz normale EntryQuery auf —
+     * ->fieldId()->siteId(), aber OHNE ->status(null). Eine EntryQuery filtert per Default auf
+     * status = "enabled", d. h. DEAKTIVIERTE Nested-Entries (genau die Blöcke, die wir mit
+     * op:"disable" ausblenden) tauchen in ->all() überhaupt nicht auf. Ohne diesen Fix:
+     *  - op:"enable" findet einen zuvor deaktivierten Block nie wieder -> block_not_found,
+     *  - der GET-Read meldet "enabled" strukturell immer true (das Feld wäre wertlos),
+     *  - und am gefährlichsten: reorder{} nähme deaktivierte Blöcke nicht in die sortOrder auf,
+     *    woraufhin Crafts NestedElementManager::deleteOtherNestedElements() sie beim Speichern
+     *    des Owner-Entries LÖSCHT (echter Datenverlust, nicht nur ein Anzeigefehler).
+     *
+     * Die Query wird bewusst direkt erweitert statt geklont: sie ist der auf dem Entry
+     * memoisierte Feldwert, und Craft selbst erweitert genau diesen Wert beim Speichern in
+     * NestedElementManager::getValue() um dieselben Kriterien (status(null), drafts(null), ...).
+     * Ein clone wäre riskanter, weil an der Query ein EventBehavior mit Owner-Bindung hängt.
+     * ->all() setzt kein Cached-Result, der spätere Save-Pfad bleibt also unberührt.
+     * Werte ohne status() (ElementCollection aus Eager-Loading, Drittanbieter-Queries) werden
+     * unverändert durchgereicht.
+     */
+    private function blockQueryAll(mixed $value): array
+    {
+        if (!is_object($value) || !method_exists($value, 'all')) {
+            return [];
+        }
+        if (method_exists($value, 'status')) {
+            try {
+                $value->status(null);
+            } catch (\Throwable $e) {
+                // Query-Implementierung ohne nutzbares status() — dann eben mit Default-Filter.
+            }
+        }
+        try {
+            return $value->all();
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
+    /**
      * Matrix-Blöcke eines Feldwerts auflösen. $value ist je nach Craft-Version
      * eine EntryQuery (Craft 5, verschachtelte Entries) oder eine
      * MatrixBlockQuery (Craft 4, MatrixBlock-Elemente) — beide liefern über
@@ -2527,11 +2955,9 @@ TWIG;
         if ($depth >= self::SECTION_READER_MAX_DEPTH || !is_object($query) || !method_exists($query, 'all')) {
             return [];
         }
-        try {
-            $blocks = $query->all();
-        } catch (\Throwable $e) {
-            return [];
-        }
+        // v0.20.1: blockQueryAll() statt ->all() — sonst fehlen deaktivierte Blöcke komplett
+        // (siehe Docblock dort); "enabled" unten könnte sonst nie false sein.
+        $blocks = $this->blockQueryAll($query);
         $out = [];
         foreach ($blocks as $index => $block) {
             if ($budget['count'] >= self::SECTION_READER_MAX_BLOCKS) {
@@ -2551,6 +2977,10 @@ TWIG;
                 'block_id' => (int)($block->id ?? 0),
                 'block_type' => (string)($blockType->handle ?? ''),
                 'block_label' => (string)($blockType->name ?? ''),
+                // v0.20.0: Enabled-Status mitliefern — Voraussetzung dafür, dass ein Aufrufer (Worker)
+                // vor einem disable/enable-Patch (siehe applyEntrySectionPatches) den aktuellen Stand
+                // kennt, statt blind zu schalten. Non-breaking additive Erweiterung des Response-Shapes.
+                'enabled' => (bool)($block->enabled ?? true),
                 'fields' => $this->resolveBlockFields($block, $depth, $budget),
             ];
         }
@@ -2584,11 +3014,8 @@ TWIG;
         if ($depth >= self::SECTION_READER_MAX_DEPTH || !is_object($query) || !method_exists($query, 'all')) {
             return [];
         }
-        try {
-            $all = $query->all();
-        } catch (\Throwable $e) {
-            return [];
-        }
+        // v0.20.1: siehe resolveMatrixBlocks() — auch Neo-Queries filtern per Default auf enabled.
+        $all = $this->blockQueryAll($query);
         $topLevel = array_values(array_filter($all, static function ($block) {
             try {
                 return !isset($block->level) || (int)$block->level === 1;
@@ -2620,11 +3047,15 @@ TWIG;
                 'block_id' => (int)($block->id ?? 0),
                 'block_type' => (string)($blockType->handle ?? ''),
                 'block_label' => (string)($blockType->name ?? ''),
+                // v0.20.0: siehe resolveMatrixBlocks() — gleiche additive Erweiterung für Neo-Blöcke.
+                'enabled' => (bool)($block->enabled ?? true),
                 'fields' => $this->resolveBlockFields($block, $depth, $budget),
             ];
             try {
                 if ($depth + 1 < self::SECTION_READER_MAX_DEPTH && method_exists($block, 'getChildren')) {
-                    $children = $block->getChildren()->all();
+                    // v0.20.1: auch hier über blockQueryAll(), damit deaktivierte Kind-Blöcke
+                    // im Read auftauchen (konsistent mit der Top-Level-Liste).
+                    $children = $this->blockQueryAll($block->getChildren());
                     if (!empty($children)) {
                         $childOut = $this->resolveNeoBlockList($fieldHandle, $children, $depth + 1, $budget);
                         if (!empty($childOut)) {
@@ -3843,6 +4274,8 @@ TWIG;
                 'hygiene' => $this->rollbackHygiene($log['targetKey'], $before),
                 'entry' => $this->rollbackEntry($log['targetKey'], $before),
                 'entry-section' => $this->rollbackEntrySection($log['targetKey'], $before),
+                'entry-section-enabled' => $this->rollbackEntrySectionEnabled($log['targetKey'], $before),
+                'entry-section-order' => $this->rollbackEntrySectionOrder($log['targetKey'], $before),
                 'restore_point' => $this->restoreSnapshot(json_decode($log['afterJson'], true) ?: []),
                 'section_template' => $this->rollbackSectionTemplate($log['targetKey'], $before),
                 default => ['ok' => false, 'error' => 'unknown_target_type'],
@@ -3916,6 +4349,8 @@ TWIG;
         'hygiene' => 'robots.txt/llms.txt',
         'entry' => 'Blog-Entry',
         'entry-section' => 'Block-Feld',
+        'entry-section-enabled' => 'Sektion ein-/ausgeblendet',
+        'entry-section-order' => 'Sektions-Reihenfolge',
         'restore_point' => 'Sicherungspunkt',
         'section_template' => 'Section-Template',
     ];
@@ -4103,8 +4538,10 @@ TWIG;
         }
 
         try {
-            $blockQuery = $entry->getFieldValue($fieldHandle);
-            $blocks = (is_object($blockQuery) && method_exists($blockQuery, 'all')) ? $blockQuery->all() : [];
+            // v0.20.1: blockQueryAll() — ein zwischenzeitlich deaktivierter Block wäre in der
+            // Default-Query unsichtbar und der Rollback würde fälschlich block_no_longer_exists
+            // melden. Siehe Docblock von blockQueryAll().
+            $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
         } catch (\Throwable $e) {
             return ['ok' => false, 'error' => 'block_query_failed'];
         }
@@ -4127,6 +4564,119 @@ TWIG;
         }
         if (!Craft::$app->getElements()->saveElement($target)) {
             return ['ok' => false, 'error' => 'save_failed', 'details' => $target->getErrors()];
+        }
+        return ['ok' => true, 'action' => 'restored'];
+    }
+
+    /**
+     * v0.20.0 — Rollback eines op:"disable"/"enable"-Patches (siehe applyEntrySectionPatches()).
+     * targetKey-Format: "<entryId>:<fieldHandle>:<blockId>" (3 Segmente, KEIN subField — daher
+     * eigener targetType statt Wiederverwendung von rollbackEntrySection()).
+     */
+    private function rollbackEntrySectionEnabled(string $targetKey, ?array $before): array
+    {
+        $parts = explode(':', $targetKey, 3);
+        if (count($parts) !== 3 || $before === null || !array_key_exists('value', $before)) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+        [$entryId, $fieldHandle, $blockId] = $parts;
+
+        $entry = Entry::find()->id((int)$entryId)->status(null)->one();
+        if (!$entry) {
+            return ['ok' => false, 'error' => 'entry_no_longer_exists'];
+        }
+        try {
+            // v0.20.1: blockQueryAll() ist hier ZWINGEND — dieser Rollback-Pfad existiert genau
+            // dafür, einen deaktivierten Block wieder zu aktivieren. Mit der Default-Query
+            // (status = enabled) wäre der Block unsichtbar und der Rollback strukturell unmöglich.
+            $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'block_query_failed'];
+        }
+        $target = null;
+        foreach ($blocks as $b) {
+            if ((int)($b->id ?? 0) === (int)$blockId) {
+                $target = $b;
+                break;
+            }
+        }
+        if ($target === null) {
+            return ['ok' => false, 'error' => 'block_no_longer_exists'];
+        }
+        $target->enabled = (bool)$before['value'];
+        if (!Craft::$app->getElements()->saveElement($target)) {
+            return ['ok' => false, 'error' => 'save_failed', 'details' => $target->getErrors()];
+        }
+        return ['ok' => true, 'action' => 'restored'];
+    }
+
+    /**
+     * v0.20.0 — Rollback eines reorder{}-Aufrufs (siehe applyBlockReorder()). targetKey-Format:
+     * "<entryId>:<fieldHandle>", before = {"order": [blockId, blockId, ...]} (ursprüngliche
+     * Reihenfolge VOR dem Reorder, aus logChange() dort).
+     *
+     * v0.20.1: benutzt exakt dasselbe korrigierte Delta-Format ['sortOrder' => [ints]] wie
+     * applyBlockReorder() — inklusive der Regel, dass ALLE Blöcke (auch deaktivierte, daher
+     * blockQueryAll()) in der Liste stehen müssen, weil Craft nicht gelistete Nested-Entries
+     * beim Speichern löscht.
+     */
+    private function rollbackEntrySectionOrder(string $targetKey, ?array $before): array
+    {
+        $parts = explode(':', $targetKey, 2);
+        if (count($parts) !== 2 || $before === null || !is_array($before['order'] ?? null)) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+        [$entryId, $fieldHandle] = $parts;
+        $originalOrder = array_map('intval', $before['order']);
+
+        $entry = Entry::find()->id((int)$entryId)->status(null)->one();
+        if (!$entry) {
+            return ['ok' => false, 'error' => 'entry_no_longer_exists'];
+        }
+        try {
+            // v0.20.1: siehe applyBlockReorder() — fehlende (deaktivierte) Blöcke in der
+            // sortOrder-Liste würden von Craft gelöscht.
+            $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'block_query_failed'];
+        }
+        if (empty($blocks)) {
+            return ['ok' => false, 'error' => 'reorder_no_blocks'];
+        }
+        $byId = [];
+        foreach ($blocks as $b) {
+            $byId[(int)($b->id ?? 0)] = $b;
+        }
+        $ordered = [];
+        $used = [];
+        foreach ($originalOrder as $bid) {
+            if (isset($byId[$bid]) && !isset($used[$bid])) {
+                $ordered[] = $byId[$bid];
+                $used[$bid] = true;
+            }
+        }
+        foreach ($blocks as $b) {
+            $bid = (int)($b->id ?? 0);
+            if (!isset($used[$bid])) {
+                $ordered[] = $b;
+                $used[$bid] = true;
+            }
+        }
+        $orderedIds = array_values(array_filter(
+            array_map(static fn($b) => (int)($b->id ?? 0), $ordered),
+            static fn($id) => $id > 0
+        ));
+        if (count($orderedIds) !== count($blocks)) {
+            return ['ok' => false, 'error' => 'reorder_incomplete_block_ids'];
+        }
+        try {
+            // v0.20.1: Delta-Format statt Objekt-Array (siehe applyBlockReorder()).
+            $entry->setFieldValue($fieldHandle, ['sortOrder' => $orderedIds]);
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'set_field_value_failed'];
+        }
+        if (!Craft::$app->getElements()->saveElement($entry)) {
+            return ['ok' => false, 'error' => 'save_failed', 'details' => $entry->getErrors()];
         }
         return ['ok' => true, 'action' => 'restored'];
     }
