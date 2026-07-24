@@ -142,6 +142,11 @@ class ApiController extends Controller
                 'ab_script_inject', 'tracker_inject', 'audit_fix', 'media_inventory',
                 'site_inventory', 'entry_sections', 'entry_section_write',
                 'entry_section_visibility', 'entry_section_reorder', 'template_page_build',
+                // v0.21.0 — Copy-&-Rebuild: /duplicate-page kann in eine ANDERE
+                // Section klonen (macht die Startseite erstmals zu einer legalen
+                // Klonquelle), /site-inventory liefert Renderbarkeit + Block-Felder
+                // je Section, damit der Worker ein Ziel deterministisch waehlen kann.
+                'clone_into_section', 'site_inventory_targets',
             ],
             'sections_ok' => [
                 'blog' => (bool)$this->sectionsService()->getSectionByHandle($settings->blogSectionHandle),
@@ -1102,14 +1107,22 @@ class ApiController extends Controller
                     $transaction->rollBack();
                     return $this->asJson(['ok' => false, 'error' => 'template_entry_type_save_failed', 'details' => $entryType->getErrors()])->setStatusCode(500);
                 }
+                // v0.21.0 — 404-Falle beseitigt: bis v0.20.1 wurde hier
+                // hasUrls=true mit template=null gesetzt. Section_SiteSettings
+                // validiert `template` NIE (nur `uriFormat` ist bei hasUrls
+                // Pflicht), die Section speichert also klaglos — und jede
+                // daraus geklonte Seite laeuft beim Rendern in einen 404.
+                // Jetzt: Template der Quell-Section erben, wenn es existiert,
+                // sonst die Vorlagen-Section komplett ohne URLs anlegen.
+                $urlDefaults = $this->resolveSectionTemplateDefaults($source);
                 $siteSettingsList = [];
                 foreach (Craft::$app->getSites()->getAllSites() as $s) {
                     $siteSettingsList[] = new Section_SiteSettings([
                         'siteId' => $s->id,
                         'enabledByDefault' => false,
-                        'hasUrls' => true,
-                        'uriFormat' => 'deon-vorlagen/{slug}',
-                        'template' => null,
+                        'hasUrls' => $urlDefaults['has_urls'],
+                        'uriFormat' => $urlDefaults['has_urls'] ? 'deon-vorlagen/{slug}' : null,
+                        'template' => $urlDefaults['template'],
                     ]);
                 }
                 $templateSection = new Section();
@@ -1128,6 +1141,14 @@ class ApiController extends Controller
                 $transaction->rollBack();
                 return $this->asJson(['ok' => false, 'error' => 'template_section_exception', 'message' => $e->getMessage()])->setStatusCode(500);
             }
+        }
+
+        // v0.21.0 — Selbstheilung fuer Kundensites, auf denen v0.19/v0.20 die
+        // Vorlagen-Section bereits mit hasUrls=true + template=null angelegt hat.
+        // Ohne diesen Schritt bliebe die 404-Falle dort fuer immer bestehen.
+        $sectionRepaired = false;
+        if (!$sectionCreated) {
+            $sectionRepaired = $this->repairTemplateSectionUrls($templateSection, $source);
         }
 
         $targetEntryType = $templateSection->getEntryTypes()[0] ?? null;
@@ -1167,6 +1188,7 @@ class ApiController extends Controller
                     'ok' => true,
                     'created' => false,
                     'section_created' => $sectionCreated,
+                    'section_repaired' => $sectionRepaired,
                     'entry_id' => $existing->id,
                     'section_handle' => $templateSection->handle,
                     'entry_type_handle' => $targetEntryType->handle,
@@ -1203,12 +1225,297 @@ class ApiController extends Controller
             'ok' => true,
             'created' => true,
             'section_created' => $sectionCreated,
+            'section_repaired' => $sectionRepaired,
             'entry_id' => $clone->id,
             'section_handle' => $templateSection->handle,
             'entry_type_handle' => $targetEntryType->handle,
             'field_handle' => $fieldHandle,
             'plugin_version' => Plugin::getInstance()->getVersion(),
         ]);
+    }
+
+    /**
+     * v0.21.0 — existiert dieses Twig-Template im Site-Template-Pfad?
+     *
+     * Duennes, defensives Wrapper um View::doesTemplateExist(): der Aufruf kann
+     * bei kaputten Template-Roots werfen, und ein geworfener Fehler hier darf
+     * niemals einen ganzen Klon-Request killen. Im Zweifel `false` — dann wird
+     * die Vorlagen-Section ohne URLs angelegt, was immer sicher ist.
+     */
+    private function templateExists(?string $template): bool
+    {
+        $template = trim((string)$template);
+        if ($template === '') {
+            return false;
+        }
+        try {
+            return (bool)Craft::$app->getView()->doesTemplateExist($template, \craft\web\View::TEMPLATE_MODE_SITE);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * v0.21.0 — Section_SiteSettings einer Section fuer die primaere Site.
+     *
+     * getSiteSettings() liefert ein nach siteId indiziertes Array. Bevorzugt
+     * wird die primaere Site; existiert dafuer kein Eintrag (Section nicht auf
+     * allen Sites aktiviert), faellt es auf den ersten vorhandenen zurueck.
+     */
+    private function primarySiteSettings(Section $section): ?Section_SiteSettings
+    {
+        try {
+            $all = $section->getSiteSettings();
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if (empty($all)) {
+            return null;
+        }
+        $primaryId = null;
+        try {
+            $primaryId = Craft::$app->getSites()->getPrimarySite()->id;
+        } catch (\Throwable $e) {
+            $primaryId = null;
+        }
+        if ($primaryId !== null && isset($all[$primaryId])) {
+            return $all[$primaryId];
+        }
+        $first = reset($all);
+        return $first instanceof Section_SiteSettings ? $first : null;
+    }
+
+    /**
+     * v0.21.0 — welche URL-/Template-Einstellung bekommt die Vorlagen-Section?
+     *
+     * Hintergrund (die eigentliche 404-Falle): Section_SiteSettings validiert
+     * `template` nie — Pflicht ist bei hasUrls ausschliesslich `uriFormat`.
+     * Eine Section mit hasUrls=true und template=null speichert daher sauber
+     * und faellt erst beim Rendern mit 404 um. Bis v0.20.1 wurde genau das
+     * angelegt.
+     *
+     * Richtig ist: das Template der QUELL-Section erben, wenn es existiert —
+     * dann rendert die Vorlage durch dieselbe Template-Kette wie das Original.
+     * Gibt es keins (Single-Sections tragen ihr Template oft direkt, oder das
+     * Theme routet ueber ein Element-Fallback), wird die Vorlagen-Section ganz
+     * ohne URLs angelegt. Das ist legal, verhindert jede 404-Seite und ist fuer
+     * eine reine Kopiervorlage ohnehin das gewuenschte Verhalten.
+     *
+     * @return array{has_urls: bool, template: ?string}
+     */
+    private function resolveSectionTemplateDefaults(Entry $source): array
+    {
+        $off = ['has_urls' => false, 'template' => null];
+        try {
+            $sourceSection = $source->getSection();
+        } catch (\Throwable $e) {
+            return $off;
+        }
+        if (!$sourceSection instanceof Section) {
+            return $off;
+        }
+        $settings = $this->primarySiteSettings($sourceSection);
+        if ($settings === null || !$settings->hasUrls) {
+            return $off;
+        }
+        if (!$this->templateExists($settings->template)) {
+            return $off;
+        }
+        return ['has_urls' => true, 'template' => (string)$settings->template];
+    }
+
+    /**
+     * v0.21.0 — Selbstheilung fuer bereits vorhandene, kaputte Vorlagen-Sections.
+     *
+     * Auf Sites, die v0.19.0/v0.20.x schon einmal aufgerufen haben, existiert
+     * "deonTemplates" bereits mit hasUrls=true und template=null. Ohne Reparatur
+     * bliebe die 404-Falle dort dauerhaft bestehen, weil die Section nie wieder
+     * neu angelegt wird. Repariert wird nur der eindeutig kaputte Zustand
+     * (URLs an, Template fehlt oder existiert nicht); eine bewusst konfigurierte
+     * Section mit gueltigem Template wird nicht angefasst.
+     */
+    private function repairTemplateSectionUrls(Section $section, Entry $source): bool
+    {
+        try {
+            $all = $section->getSiteSettings();
+        } catch (\Throwable $e) {
+            return false;
+        }
+        if (empty($all)) {
+            return false;
+        }
+
+        $broken = false;
+        foreach ($all as $settings) {
+            if ($settings instanceof Section_SiteSettings && $settings->hasUrls && !$this->templateExists($settings->template)) {
+                $broken = true;
+                break;
+            }
+        }
+        if (!$broken) {
+            return false;
+        }
+
+        $defaults = $this->resolveSectionTemplateDefaults($source);
+        foreach ($all as $settings) {
+            if (!$settings instanceof Section_SiteSettings) {
+                continue;
+            }
+            $settings->hasUrls = $defaults['has_urls'];
+            $settings->uriFormat = $defaults['has_urls'] ? 'deon-vorlagen/{slug}' : null;
+            $settings->template = $defaults['template'];
+        }
+
+        try {
+            $section->setSiteSettings($all);
+            return (bool)$this->sectionsService()->saveSection($section);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * v0.21.0 — Handles aller Block-Felder (Matrix/Neo) eines Field-Layouts.
+     *
+     * Basis fuer die Ziel-Validierung beim Klonen: ein Klon in einen Entry-Type,
+     * dessen Layout das Block-Feld der Quelle nicht enthaelt, laesst zwar
+     * duplicateElement() durchlaufen, verliert aber saemtliche Sektionen — die
+     * Seite waere danach leer. Deshalb wird das vorher geprueft und mit 409
+     * abgelehnt statt eine leere Seite zu erzeugen.
+     *
+     * @return string[]
+     */
+    private function blockFieldHandles(?FieldLayout $layout): array
+    {
+        if ($layout === null) {
+            return [];
+        }
+        $handles = [];
+        try {
+            $fields = $layout->getCustomFields();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        foreach ($fields as $f) {
+            if ($f === null) {
+                continue;
+            }
+            if ($f instanceof MatrixField || $this->isNeoField($f)) {
+                $handles[] = (string)$f->handle;
+            }
+        }
+        return $handles;
+    }
+
+    /**
+     * v0.21.0 — Ziel-Section/Entry-Type fuer einen Klon aufloesen und validieren.
+     *
+     * Der Kern des Copy-&-Rebuild-Fixes. Bis v0.20.1 klonte /duplicate-page
+     * IMMER in die Section der Quelle. Die Startseite liegt aber in einer
+     * Single-Section (genau ein Entry), war damit als Quelle strukturell
+     * unbrauchbar — und genau deshalb landete jede erzeugte Seite im generischen
+     * Fallback statt im Kundentheme.
+     *
+     * Rueckgabe: [sectionId, typeId, Fehler-Response]. Ohne angeforderte Ziel-
+     * Section [null, null, null] — der Aufrufer klont dann wie bisher in place.
+     *
+     * @return array{0: ?int, 1: ?int, 2: ?Response}
+     */
+    private function resolveCloneTarget(Entry $source, string $sectionHandle, string $entryTypeHandle): array
+    {
+        $sectionHandle = trim($sectionHandle);
+        $entryTypeHandle = trim($entryTypeHandle);
+        if ($sectionHandle === '') {
+            return [null, null, null];
+        }
+
+        $section = $this->sectionsService()->getSectionByHandle($sectionHandle);
+        if (!$section) {
+            return [null, null, $this->asJson([
+                'ok' => false,
+                'error' => 'target_section_not_found',
+                'target_section_handle' => $sectionHandle,
+            ])->setStatusCode(404)];
+        }
+
+        // Eine Single-Section fasst per Definition genau einen Entry. Ein Klon
+        // dorthin waere kein zusaetzlicher Entry, sondern eine Verdraengung der
+        // bestehenden Seite — auf einer Kundensite inakzeptabel.
+        if ($section->type === Section::TYPE_SINGLE) {
+            return [null, null, $this->asJson([
+                'ok' => false,
+                'error' => 'target_section_is_single',
+                'target_section_handle' => $sectionHandle,
+                'message' => 'Eine Single-Section fasst genau einen Entry — ein Klon dorthin wuerde die bestehende Seite verdraengen.',
+            ])->setStatusCode(409)];
+        }
+
+        $entryTypes = $section->getEntryTypes();
+        if (empty($entryTypes)) {
+            return [null, null, $this->asJson([
+                'ok' => false,
+                'error' => 'target_section_has_no_entry_type',
+                'target_section_handle' => $sectionHandle,
+            ])->setStatusCode(409)];
+        }
+
+        $sourceBlockFields = $this->blockFieldHandles($source->getFieldLayout());
+
+        $target = null;
+        if ($entryTypeHandle !== '') {
+            foreach ($entryTypes as $et) {
+                if ($et->handle === $entryTypeHandle) {
+                    $target = $et;
+                    break;
+                }
+            }
+            if ($target === null) {
+                return [null, null, $this->asJson([
+                    'ok' => false,
+                    'error' => 'target_entry_type_not_in_section',
+                    'target_section_handle' => $sectionHandle,
+                    'target_entry_type_handle' => $entryTypeHandle,
+                    'available_entry_types' => array_map(static fn($et) => $et->handle, $entryTypes),
+                ])->setStatusCode(409)];
+            }
+        } else {
+            // Ohne expliziten Entry-Type den ersten waehlen, dessen Layout ein
+            // Block-Feld mit der Quelle teilt — Craft-Feld-Handles sind global
+            // eindeutig, ein gleicher Handle ist also dasselbe Feld und traegt
+            // dieselbe Block-Type-Palette.
+            foreach ($entryTypes as $et) {
+                $shared = array_intersect($sourceBlockFields, $this->blockFieldHandles($et->getFieldLayout()));
+                if (!empty($shared)) {
+                    $target = $et;
+                    break;
+                }
+            }
+            if ($target === null) {
+                $target = reset($entryTypes);
+            }
+        }
+
+        if ($r = $this->checkEntryTypeTitleField($target)) {
+            return [null, null, $r];
+        }
+
+        // Block-Feld-Deckung pruefen: nur wenn die Quelle ueberhaupt Bloecke hat.
+        if (!empty($sourceBlockFields)) {
+            $targetBlockFields = $this->blockFieldHandles($target->getFieldLayout());
+            if (empty(array_intersect($sourceBlockFields, $targetBlockFields))) {
+                return [null, null, $this->asJson([
+                    'ok' => false,
+                    'error' => 'target_block_field_missing',
+                    'target_section_handle' => $sectionHandle,
+                    'target_entry_type_handle' => $target->handle,
+                    'source_block_fields' => array_values($sourceBlockFields),
+                    'target_block_fields' => array_values($targetBlockFields),
+                    'message' => 'Der Ziel-Entry-Type hat keines der Block-Felder der Quelle — der Klon waere ohne Sektionen.',
+                ])->setStatusCode(409)];
+            }
+        }
+
+        return [(int)$section->id, (int)$target->id, null];
     }
 
     /** CKEditor, falls installiert, sonst Redactor, sonst PlainText (multiline) — in dieser Reihenfolge. */
@@ -1691,15 +1998,53 @@ TWIG;
         $sections = [];
         foreach ($this->sectionsService()->getAllSections() as $section) {
             $sample = Entry::find()->sectionId($section->id)->status(null)->orderBy(['dateUpdated' => SORT_DESC])->one();
+
+            // v0.21.0 — Renderbarkeit und Block-Felder je Section. Ohne diese
+            // Angaben konnte der Worker ein Klonziel nur raten: Eine Section
+            // ohne existierendes Template speichert klaglos (Craft validiert
+            // `template` nie), liefert beim Aufruf aber einen 404 — und eine
+            // Section ohne Block-Feld ergibt einen Klon ohne Sektionen.
+            $settings = $this->primarySiteSettings($section);
+            $template = $settings?->template !== null ? (string)$settings->template : null;
+            $hasUrls = (bool)($settings?->hasUrls ?? false);
+            $templateExists = $this->templateExists($template);
+
+            $entryTypes = [];
+            try {
+                $ets = $section->getEntryTypes();
+            } catch (\Throwable $e) {
+                $ets = [];
+            }
+            foreach ($ets as $et) {
+                $entryTypes[] = [
+                    'handle' => (string)$et->handle,
+                    'name' => (string)$et->name,
+                    'has_title_field' => ($et->hasTitleField || !empty($et->titleFormat)),
+                    'block_field_handles' => $this->blockFieldHandles($et->getFieldLayout()),
+                ];
+            }
+
             $sections[] = [
                 'handle' => $section->handle,
                 'type' => $section->type,
                 'name' => $section->name,
                 'entry_count' => (int)Entry::find()->sectionId($section->id)->status(null)->count(),
                 'sample_entry_id' => $sample ? (int)$sample->id : null,
+                'has_urls' => $hasUrls,
+                'uri_format' => $settings?->uriFormat !== null ? (string)$settings->uriFormat : null,
+                'template' => $template,
+                'template_exists' => $templateExists,
+                // Ein Klonziel ist nur dann brauchbar, wenn die erzeugte Seite
+                // auch wirklich ausgeliefert wird — URL UND vorhandenes Template.
+                'renderable' => ($hasUrls && $templateExists),
+                'entry_types' => $entryTypes,
             ];
         }
-        return $this->asJson(['ok' => true, 'sections' => $sections]);
+        return $this->asJson([
+            'ok' => true,
+            'sections' => $sections,
+            'plugin_version' => Plugin::getInstance()->getVersion(),
+        ]);
     }
 
     /**
@@ -2326,6 +2671,27 @@ TWIG;
         }
         $h1Override = trim((string)($body['h1_override'] ?? ''));
 
+        // v0.21.0 — Copy-&-Rebuild: optionales Klonziel. Ohne diese Angabe klont
+        // duplicateElement() IMMER in die Section der Quelle zurueck. Genau daran
+        // scheiterte die Startseite als Vorlage: sie liegt in einer `single`-
+        // Section, die per Definition nur einen Entry fasst — der Worker musste
+        // sie deshalb als Quelle ausschliessen. Mit target_section_handle wird
+        // die Startseite erstmals zu einer legalen Klonquelle.
+        $targetSectionId = null;
+        $targetTypeId = null;
+        $targetSectionHandle = trim((string)($body['target_section_handle'] ?? ''));
+        $targetEntryTypeHandle = trim((string)($body['target_entry_type_handle'] ?? ''));
+        if ($targetSectionHandle !== '') {
+            [$targetSectionId, $targetTypeId, $targetError] = $this->resolveCloneTarget(
+                $source,
+                $targetSectionHandle,
+                $targetEntryTypeHandle
+            );
+            if ($targetError !== null) {
+                return $targetError;
+            }
+        }
+
         [$bodyHandle, $sourceHtml] = $this->resolveEntryBody($source);
 
         // Textaustausch auf Body-HTML (alle find/replace-Paare)
@@ -2358,9 +2724,19 @@ TWIG;
                     'bodyFieldHandle' => $bodyHandle, 'bodyValue' => $bodyHandle !== null ? $this->safeFieldString($entry, $bodyHandle) : '',
                 ];
             } else {
-                $entry = Craft::$app->getElements()->duplicateElement($source, [
-                    'title' => mb_substr($title, 0, 255),
-                ]);
+                // Section/Entry-Type muessen BEIM Duplizieren gesetzt werden —
+                // nachtraeglich waere der Klon bereits in der Quell-Section
+                // gespeichert (und in einer `single` haette er die bestehende
+                // Seite verdraengt). `slug => null` erzwingt eine frische
+                // Slug-Ableitung statt "…-1" aus dem Original.
+                $newAttributes = ['title' => mb_substr($title, 0, 255)];
+                if ($targetSectionId !== null && $targetTypeId !== null) {
+                    $newAttributes['sectionId'] = $targetSectionId;
+                    $newAttributes['typeId'] = $targetTypeId;
+                    $newAttributes['slug'] = null;
+                    $newAttributes['enabled'] = false;
+                }
+                $entry = Craft::$app->getElements()->duplicateElement($source, $newAttributes);
             }
         } catch (\Throwable $e) {
             return $this->asJson(['ok' => false, 'error' => 'duplicate_failed', 'message' => $e->getMessage()])->setStatusCode(500);
@@ -2395,6 +2771,22 @@ TWIG;
             'bodyFieldHandle' => $bodyHandle, 'bodyValue' => $bodyHandle !== null ? $this->safeFieldString($entry, $bodyHandle) : '',
         ], 'duplicate-page von #' . $source->id);
 
+        // v0.21.0 — additive Felder. `success` und alle bestehenden Keys bleiben
+        // unveraendert; der Worker erkennt die neue Faehigkeit an
+        // `typeof body.cloned_into_section === "boolean"`.
+        $entrySectionHandle = null;
+        $entryTypeHandle = null;
+        try {
+            $entrySectionHandle = $entry->getSection()?->handle;
+        } catch (\Throwable $e) {
+            $entrySectionHandle = null;
+        }
+        try {
+            $entryTypeHandle = $entry->getType()->handle;
+        } catch (\Throwable $e) {
+            $entryTypeHandle = null;
+        }
+
         return $this->asJson([
             'success' => true,
             'post_id' => $entry->id,
@@ -2403,6 +2795,9 @@ TWIG;
             'page_url' => $entry->getUrl(),
             'status' => $entry->enabled ? 'publish' : 'draft',
             'rollback_id' => 'rb_' . $changeId,
+            'section_handle' => $entrySectionHandle,
+            'entry_type_handle' => $entryTypeHandle,
+            'cloned_into_section' => ($targetSectionId !== null),
             'plugin_version' => Plugin::getInstance()->getVersion(),
         ]);
     }
