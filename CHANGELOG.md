@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.20.1 - 2026-07-24
+
+> Ersetzt den nie veröffentlichten internen Entwurf 0.20.0 vollständig. Ein Craft-Review gegen den
+> echten Quelltext von `craftcms/cms` 5.10.10 hat in diesem Entwurf zwei Defekte gefunden, einer
+> davon mit echtem Datenverlust-Potenzial. Beide sind unten dokumentiert und behoben; der
+> 0.20.0-Handoff darf **nicht** angewendet werden.
+
+### Fixed (gegenüber dem 0.20.0-Entwurf)
+- **Kritisch — `reorder` hätte alle Blöcke der Sektion löschen können.** Der Entwurf übergab
+  `Entry::setFieldValue($fieldHandle, $orderedBlocks)` ein Array instanziierter `Entry`-Objekte.
+  Gegen `craft\fields\Matrix` (5.10.10) geprüft ist das kein gültiges Wertformat:
+  `_normalizeValueInternal()` reicht ein Array an `_createEntriesFromSerializedData()` weiter, wo
+  ein Objekt-Array im Legacy-Zweig mit numerischen Schlüsseln `0,1,2…` landet, zu keiner echten
+  Entry-ID passt, in den "neuer Block"-Zweig fällt (der ein `type` verlangt) und per `continue`
+  für **jeden** Block verworfen wird. Übrig bleibt ein leeres Set, das
+  `NestedElementManager::saveNestedElements()` an `deleteOtherNestedElements()` weitergibt —
+  womit sämtliche Blöcke des Feldes gelöscht worden wären. Jetzt wird das korrekte Delta-Format
+  `['sortOrder' => [id, id, …]]` (reine Integer-IDs, kein `entries`-Key) verwendet; Craft führt
+  damit ausschließlich ein `UPDATE` auf `elements_owners.sortOrder` aus — kein Anlegen, kein
+  Löschen. Zusätzliches Sicherheitsnetz: hat nicht jeder vorhandene Block eine verwertbare ID,
+  bricht der Aufruf mit `reorder_incomplete_block_ids` ab, statt mit unvollständiger Liste zu
+  speichern. Betraf `applyBlockReorder()` und `rollbackEntrySectionOrder()`.
+- **Kritisch — deaktivierte Blöcke waren für das Plugin unsichtbar.** `Matrix::createEntryQuery()`
+  baut den Feldwert als normale `EntryQuery` mit `->fieldId()->siteId()`, aber **ohne**
+  `->status(null)` — der Default-Statusfilter `enabled` blendet also genau die Blöcke aus, die per
+  `op:"disable"` ausgeblendet wurden. Folgen im Entwurf: `op:"enable"` konnte einen zuvor
+  deaktivierten Block nie wiederfinden (`block_not_found`), das neue `enabled`-Feld im GET-Read
+  wäre strukturell immer `true` gewesen, und — am gefährlichsten — `reorder` hätte deaktivierte
+  Blöcke nicht in die `sortOrder` aufgenommen, woraufhin Craft sie beim Speichern gelöscht hätte.
+  Alle Block-Queries laufen jetzt über den neuen Helper `blockQueryAll()`, der `->status(null)`
+  setzt, bevor gelesen wird (Query wird bewusst mutiert statt geklont: Craft definiert auf
+  `ElementQuery`/`Query` kein `__clone`, und `NestedElementManager::getValue()` erweitert
+  denselben memoisierten Feldwert intern um exakt dieselben Kriterien). Betraf
+  `resolveMatrixBlocks()`, `resolveNeoBlocks()`, die Neo-`getChildren()`-Rekursion,
+  `applyEntrySectionPatches()`, `applyBlockReorder()`, `rollbackEntrySection()`,
+  `rollbackEntrySectionEnabled()` und `rollbackEntrySectionOrder()`.
+
+### Changed
+- `GET /deon-ai/entry-sections/<id>` listet als Folge des Status-Fixes jetzt **auch deaktivierte
+  Blöcke** auf (erkennbar an `enabled: false`). Das ist beabsichtigt und Voraussetzung dafür, dass
+  `op:"enable"` und `reorder` überhaupt korrekt arbeiten können — Aufrufer, die nur die sichtbaren
+  Sektionen brauchen, filtern auf `enabled === true`.
+
+### Added
+- **`POST /deon-ai/entry-sections/<id>` — neue Patch-Operation `op` je Eintrag in `patches[]`** (Default weiterhin `"set"`, unverändertes Text-Patch-Verhalten aus v0.18.0 — voll rückwärtskompatibel). Neu: `op: "disable"`/`"enable"` — schaltet einen einzelnen Matrix-/Neo-Block sichtbar aus bzw. wieder ein (`{ field_handle, block_id?, block_index?, op: "disable" }`, kein `field`/`value` nötig). Bewusst KEIN Hard-Delete: der Block bleibt als Element erhalten, nur `enabled=false` — reversibel über `op:"enable"` oder `/deon-ai/rollback`, konsistent mit dem Rest des Plugins, das nie destruktiv löscht. Schließt den "Sektion aus der kopierten Seite rausnehmen"-Teil der Copy-&-Rebuild-Vision.
+- **`POST /deon-ai/entry-sections/<id>` — neuer optionaler Body-Key `reorder`**: `{ "field_handle": "heroSection", "block_ids": [123, 456, 789] }` bringt die Blöcke eines Matrix-Feldes in eine neu vorgegebene Reihenfolge (nicht erwähnte Blöcke werden ans Ende angehängt statt zu verschwinden). Kann zusammen mit `patches[]` oder allein aufgerufen werden (patches[] ist dafür nicht mehr Pflicht). Nutzt dasselbe non-destruktive "Feldwert neu setzen"-Prinzip wie `duplicateElement()` in `/build-template-page` — keine Elemente werden neu erstellt oder gelöscht, nur umsortiert. Aktuell nur für Matrix-Felder (Neo liefert `reorder_neo_not_supported` — Neo verschachtelt Kind-Blöcke strukturell anders, dafür bräuchte es ein eigenes, hier noch nicht gebautes Vorgehen). Schließt den "Sektionen umstrukturieren"-Teil der Vision.
+- `GET /deon-ai/entry-sections/<id>` liefert pro Block jetzt zusätzlich `enabled` (bool) — Voraussetzung dafür, dass ein Aufrufer vor einem `disable`/`enable`-Patch den aktuellen Stand kennt.
+- Beide neuen Operationen sind einzeln über `/deon-ai/rollback` rückgängig machbar (`rollbackEntrySectionEnabled()`, `rollbackEntrySectionOrder()` — eigene Rollback-Pfade statt Wiederverwendung von `rollbackEntrySection()`, da dessen Ziel-Key-Format zwingend ein echtes Custom-Field im 4. Segment erwartet).
+- `/deon-ai/ping`-`capabilities` um `entry_section_write`, `entry_section_visibility`, `entry_section_reorder`, `template_page_build` ergänzt (fehlte im ursprünglichen Handoff für dieses Feature sowie rückwirkend für den `entry-sections`-Write aus v0.18.0).
+
+### Hinweis — noch nicht live smoke-getestet
+Das Reorder-Wertformat `['sortOrder' => [ids]]` ist gegen den echten Quelltext von `craftcms/cms` 5.10.10 verifiziert (`Matrix::_createEntriesFromSerializedData()` + `NestedElementManager::saveNestedElements()`), aber wie der `sectionId`/`typeId`-Override in `/build-template-page` in dieser Session nur mit `php -l` syntaxgeprüft, nicht gegen eine laufende Craft-Instanz ausgeführt. `disable`/`enable` ist risikoärmer (nur `$block->enabled` + `saveElement()`, dieselbe Mechanik, die das Plugin an vielen Stellen bereits produktiv nutzt), aber ebenfalls ungetestet gegen den echten Content dieser Site. Vor produktivem Einsatz einmal manuell smoke-testen (siehe Handoff-README) — `reorder` sinnvollerweise zuerst an der `disabled` Vorlagen-Section, nicht an einer Live-Seite.
+
+## 0.19.0 - 2026-07-24
+
+### Added
+- **`POST /deon-ai/build-template-page`** — baut vollautomatisch EINE Vorlagenseite mit den echten nativen Design-Blöcken der Site (demselben Matrix-/Neo-Feld, das z. B. die Startseite nutzt). Body: `{ source_entry_id, field_handle?, title?, force? }`. Hintergrund: `/duplicate-page` klont eine Seite bereits strukturell perfekt im echten Theme, aber auf frisch angebundenen Sites gibt es oft noch KEINEN Entry mit echten Blöcken außer der Startseite — und die ist als Single-Section keine sichere Massen-Kopiervorlage (URI-Format hat i. d. R. kein `{slug}`, mehrere Entries würden kollidieren). Dieser Endpoint klont die gewünschten Blöcke stattdessen in eine dedizierte, automatisch angelegte Section (`deonTemplates`, Channel-Typ, eigenes `{slug}`-URI-Format, immer `disabled` — landet nie live) und macht sie so zur sicheren Kopiervorlage für künftige Standort-/Leistungsseiten. Nutzt für den eigentlichen Klon dieselbe native, nicht-destruktive `duplicateElement()`-API wie `/duplicate-page` (kein handgebautes Matrix-/Neo-Block-Array) — die Quelle (z. B. die Startseite) wird dabei nur gelesen, nie verändert, auch wenn der Section-Wechsel fehlschlägt. Gate: `page_create` (dieselbe Freigabe wie `/duplicate-page`/`/page`). Idempotent: liefert ohne `force=true` bei wiederholten Aufrufen den bereits vorhandenen Vorlagen-Entry zurück statt Duplikate anzuhäufen.
+
 ## 0.18.0 - 2026-07-24
 
 ### Added

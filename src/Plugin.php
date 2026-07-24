@@ -89,6 +89,8 @@ class Plugin extends BasePlugin
                 $event->rules['deon-ai/self-update'] = 'deon-ai-connect/api/self-update';
                 $event->rules['deon-ai/up'] = 'deon-ai-connect/api/up';
                 $event->rules['deon-ai/setup-blog'] = 'deon-ai-connect/api/setup-blog';
+                // v0.19.0 — automatisierte Vorlagenseiten-Erstellung fuer Copy-&-Rebuild (siehe ApiController::actionBuildTemplatePage)
+                $event->rules['deon-ai/build-template-page'] = 'deon-ai-connect/api/build-template-page';
                 $event->rules['deon-ai/nav'] = 'deon-ai-connect/api/nav';
                 // v0.8.0 — Seiten-Anbindung (Contract-Parität zum WordPress-Plugin aideon-connect)
                 $event->rules['deon-ai/match-url'] = 'deon-ai-connect/api/match-url';
