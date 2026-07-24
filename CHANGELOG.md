@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.21.0 - 2026-07-24
+
+> Schließt die letzte offene Lücke der Copy-&-Rebuild-Vision: Die **Startseite** war bis hierher
+> als Kopiervorlage strukturell unerreichbar. `/duplicate-page` klonte immer in die Section der
+> Quelle zurück, und die Startseite liegt in einer `single`-Section, die per Definition genau
+> einen Entry fasst — ein Klon dorthin hätte die bestehende Seite verdrängt. Der Worker musste
+> `single`-Sections deshalb korrekt ausschließen und landete auf einer beliebigen anderen
+> Section, deren Beispiel-Entry oft nur einen einzigen Block hat. Ergebnis beim Kunden: eine
+> Seite, die nichts vom Design der Startseite hat. Der in v0.19.0 als Brücke gebaute Endpoint
+> `/build-template-page` legte seine Vorlagen-Section zudem mit `hasUrls: true` **und**
+> `template: null` an — Craft validiert `template` nie, die Section speichert also klaglos, und
+> jede daraus erzeugte Seite lief beim Rendern in einen 404.
+
+### Fixed
+- **Kritisch — `/build-template-page` legte eine dauerhaft nicht renderbare Section an.**
+  `Section_SiteSettings` wurde mit `hasUrls: true`, `uriFormat: 'deon-vorlagen/{slug}'` und
+  `template: null` erzeugt. Gegen den Quelltext von `craftcms/cms` 5.10.10 geprüft verlangt
+  `Section_SiteSettings::defineRules()` bei `hasUrls` ausschließlich `uriFormat` — `template`
+  wird **nie** validiert. Die Section speicherte damit fehlerfrei und der Defekt zeigte sich
+  erst beim Aufruf der erzeugten Seite als 404. Jetzt erbt die Vorlagen-Section die
+  Site-Settings der Quell-Section (nur wenn deren Template per
+  `View::doesTemplateExist()` tatsächlich existiert); ist dort kein nutzbares Template
+  hinterlegt, wird die Vorlagen-Section bewusst **ganz ohne URLs** angelegt — eine Vorlage
+  ohne URL ist korrekt, eine Vorlage mit kaputter URL ist eine Falle.
+- **Selbstheilung für bereits betroffene Sites.** Wurde die Section `deonTemplates` von v0.19.0
+  oder v0.20.x bereits im kaputten Zustand angelegt, repariert `/build-template-page` sie beim
+  nächsten Aufruf automatisch (neues Response-Feld `section_repaired: true`). Ohne diesen
+  Schritt bliebe der 404 dort dauerhaft bestehen, weil der Endpoint idempotent ist und eine
+  vorhandene Section nie wieder anfasste.
+
+### Added
+- **`POST /deon-ai/duplicate-page` — neue optionale Body-Keys `target_section_handle` und
+  `target_entry_type_handle`.** Damit landet der Klon in einer **anderen** Section als die
+  Quelle; `sectionId`/`typeId` gehen als `$newAttributes` direkt in
+  `Elements::duplicateElement()` (nachträglich wäre der Klon bereits in der Quell-Section
+  gespeichert). Das macht die Startseite erstmals zu einer legalen Klonquelle: Craft-Feld-Handles
+  sind global eindeutig, dasselbe Matrix-Feld hängt daher in aller Regel auch am Entry-Type der
+  regulären Unterseiten — die komplette Block-Palette der Startseite ist dort gültig. Ohne die
+  neuen Keys ist das Verhalten unverändert (voll rückwärtskompatibel).
+  Validierung vor dem Klon, jeweils mit eigenem Fehlercode statt einer 500er-Exception:
+  `target_section_not_found` (404), `target_section_is_single` (409 — ein Klon in eine
+  Single-Section würde die dortige Seite verdrängen), `target_section_has_no_entry_type` (409),
+  `target_entry_type_not_in_section` (409, inkl. `available_entry_types`),
+  `title_field_missing` (422, bestehender Check) und `target_block_field_missing` (409, inkl.
+  `source_block_fields`/`target_block_fields` — der Klon wäre sonst ohne Sektionen). Ohne
+  expliziten `target_entry_type_handle` wird der erste Entry-Type der Ziel-Section gewählt, der
+  ein Block-Feld mit der Quelle teilt.
+- `POST /deon-ai/duplicate-page` liefert zusätzlich `section_handle`, `entry_type_handle` und
+  `cloned_into_section` (bool). Alle bestehenden Felder inkl. `success` bleiben unverändert;
+  der Worker erkennt die neue Fähigkeit an `typeof body.cloned_into_section === "boolean"`.
+- **`GET /deon-ai/site-inventory` liefert pro Section jetzt `has_urls`, `uri_format`, `template`,
+  `template_exists`, `renderable` sowie `entry_types[{handle, name, has_title_field,
+  block_field_handles[]}]`** (dazu `plugin_version` auf oberster Ebene). Bisher standen dort nur
+  Handle, Typ, Name, Entry-Zahl und ein Beispiel-Entry — zu wenig, um ein Klonziel zu wählen,
+  ohne zu raten. `renderable` ist bewusst die Konjunktion aus URL **und** existierendem
+  Template, weil genau deren Auseinanderfallen den 404-Defekt oben verursacht hat.
+- Neue Einträge im `capabilities`-Array von `/deon-ai/ping`: `clone_into_section` und
+  `site_inventory_targets`.
+
+### Hinweis — Worker-Gegenpart erforderlich
+Minor-Release: neue Response-Felder und ein neuer Body-Key, keine neue Migration
+(`schemaVersion` bleibt `1.5.0`). Der Worker `deon-mvp` muss die Zielwahl aus dem angereicherten
+Inventory treffen und `target_section_handle` mitschicken — hinter einem Capability-Gate, sonst
+brechen Sites mit älterer Plugin-Version. Reihenfolge zwingend: erst dieses Plugin-Release beim
+Kunden installieren und smoke-testen, **dann** den Worker deployen. Wie v0.19.0/v0.20.1 ist auch
+dieser Stand nur mit `php -l` syntaxgeprüft, nicht gegen eine laufende Craft-Instanz ausgeführt.
+
 ## 0.20.1 - 2026-07-24
 
 > Ersetzt den nie veröffentlichten internen Entwurf 0.20.0 vollständig. Ein Craft-Review gegen den
