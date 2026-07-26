@@ -1,5 +1,142 @@
 # Changelog
 
+## 0.22.0 - 2026-07-26
+
+> Bis v0.21.1 konnte Deon AI eine Seite **lesen** und bestehende Sektionen **umschreiben,
+> aus-/einblenden und umsortieren** — aber es konnte weder eine Sektion *anlegen* noch eine
+> *entfernen*. `op:"disable"` blendet einen Block nur im Frontend aus; im Craft-CP steht er
+> weiterhin ausgegraut in der Liste. Genau das war die berechtigte Kundenrückmeldung
+> („es wurden keine Sektionen entfernt oder neu hinzugefügt"). v0.22.0 schließt diese Lücke
+> und macht damit den eigentlichen Produktgedanken erst möglich: Deon AI wählt aus den
+> **vorhandenen Skeletten des Kundendesigns** dasjenige aus, das zu einer neuen H2 bzw. zum
+> Inhalt passt, legt es an und befüllt es. Es wird nie neues Design erfunden — es wird immer
+> mit dem gearbeitet, was der Kunde bereits hat.
+
+### Added
+- **`GET /deon-ai/section-catalog` und `GET /deon-ai/section-catalog/<id>` — der Skelett-Katalog.**
+  Ohne diesen Katalog kann die AI keinen Block anlegen, weil `block_type` ein *existierender*
+  Handle sein muss. Site-Scope listet jedes Matrix-/Neo-Feld einmal (inkl. `used_in`), Entry-Scope
+  listet nur die Block-Felder dieses Entries, dafür mit je einem **Beispielblock pro Typ** aus dem
+  Entry selbst — damit sieht die AI, wie ein Skelett beim Kunden tatsächlich befüllt aussieht,
+  statt es zu raten. Pro Block-Typ werden Handle, Name, `has_title_field`, `can_add` und die
+  Sub-Felder mit Typ und Rollen-Hinweis geliefert. Mögliche Werte von `role_hint`:
+  `headline`, `subline`, `body`, `cta_label`, `cta_url`, `media` — oder `null`, wenn der
+  Handle zu keiner Rolle passt.
+  `can_add` ist bei Neo-Feldern bewusst `false` statt eines Fehlers beim Schreiben.
+- **`op:"add"` in `/deon-ai/entry-sections` — Skelett nehmen und befüllen.**
+  Body: `{"op":"add","field_handle":"…","block_type":"faqSection","position":5,"enabled":true,
+  "title":"…","fields":{"headline":"…","text":"…"}}`. `position` ist optional (ohne wird
+  hinten angehängt). Nicht setzbare Sub-Felder werden **nicht still verschluckt**, sondern in
+  `skipped_fields` mit Begründung zurückgemeldet (`sub_field_not_found`, `value_not_string`,
+  `field_not_text_writable`). Ein unbekannter `block_type` antwortet mit
+  `block_type_not_found` **plus der Liste der verfügbaren Handles**.
+- **`op:"remove"` in `/deon-ai/entry-sections` — strukturelle Entfernung, aber umkehrbar.**
+  Der Block verschwindet auch im CP aus der Liste, technisch aber als *Soft-Delete*
+  (`deleteElement($el, false)` setzt nur `dateDeleted`). Vor dem Löschen wird ein vollständiger
+  Snapshot (Typ, Enabled-State, Position, alle Textwerte) in den Change-Log geschrieben.
+- **Rollback für beide neuen Operationen.** `entry-section-added` → der erzeugte Block wird
+  wieder soft-gelöscht; `entry-section-removed` → `restoreElement()`. Beide Richtungen sind
+  idempotent: ist der Zielzustand schon erreicht (`already_absent` / `already_present`), gilt der
+  Rollback als erfolgreich, nicht als Fehler. Die Rollback-Vorschau (`/rollback/<id>/preview`)
+  hat eigene Sätze für beide Fälle statt des generischen „wird zurückgesetzt".
+- **Capabilities `section_catalog`, `entry_section_add`, `entry_section_remove`** in `/ping`.
+  Der Worker ruft die neuen Wege ausschließlich gegatet auf — ältere Installationen laufen
+  unverändert weiter.
+
+### Notes zur Sicherheit der Implementierung
+- **Kein serialisiertes `['entries' => …]`-Delta im Add-Pfad.** Angelegt wird über einen direkten
+  `saveElement()` auf dem neuen Block-Element. Der Delta-Pfad ist exakt der, der in v0.20.0
+  echten Datenverlust verursacht hat (Craft behandelt alles Nichtgenannte als gelöscht);
+  ein direkter Element-Save kann bestehende Blöcke strukturell nicht verlieren.
+- **Craft 4 und 5 getrennt behandelt, aber nicht über `version_compare`,** sondern über den
+  tatsächlichen Typ des Block-Typ-Objekts. Craft 5: der Block *ist* ein Entry,
+  `saveOwnership()` hängt ihn mit `sortOrder = MAX+1` automatisch an — `sortOrder` wird
+  deshalb bewusst **nicht** gesetzt. Craft 4: `MatrixBlock::afterSave()` schreibt
+  `sortOrder ?? 0`, es gibt kein Auto-Append — `sortOrder` wird deshalb explizit gesetzt.
+- **Soft-Delete ist gegen späteres Hard-Delete abgesichert.** Weder
+  `NestedElementManager::deleteOtherNestedElements()` (Craft 5) noch
+  `Matrix::_deleteOtherBlocks()` (Craft 4) queryen mit `->trashed(null)`; ein soft-gelöschter
+  Block ist für sie unsichtbar und kann durch einen späteren Reorder oder Owner-Save nicht
+  nachträglich hart gelöscht werden.
+- **Das optionale `position`-Delta läuft nie auf dem Entry-Objekt der laufenden Schleife,**
+  sondern auf einer frisch geladenen Kopie — sonst würde der memoisierte Matrix-Wert die
+  Blockliste der nachfolgenden Patches im selben Request vergiften. Und es ist nach Regel 3
+  ein reines `['sortOrder' => [...]]` ohne `entries`-Key.
+- **`patches[]` ist batchfest gemacht.** Craft memoisiert den Wert eines Matrix-Feldes auf der
+  Entry-Instanz. Nach einem `add`/`remove` im selben Request wäre dieser Wert veraltet: der neue
+  Block fehlte darin, der entfernte stünde noch drin, und `block_index` wäre um eins verschoben.
+  Der Endpoint merkt sich deshalb pro Feld, ob strukturell eingegriffen wurde, und liest die
+  Blockliste ab dann aus einer frisch geladenen Kopie (nur als *Lesequelle* — gespeichert wird
+  weiterhin ausschließlich das jeweilige Block-Element). Das ist kein Randfall, sondern die
+  Normalform der Aufrufe: „Sektion anlegen, dann ihre Felder füllen" in einem Request.
+- **`reorder{}` nach einem `add`/`remove` im selben Request läuft ebenfalls auf frischen Daten.**
+  Das ist der kritischste Pfad des Endpoints, weil `reorder` als einziger den Owner-Entry
+  speichert: ein aus veralteter Blockliste gebautes `sortOrder` hätte den soeben angelegten
+  Block nicht enthalten — und nicht gelistete Blöcke entfernt Crafts
+  `deleteOtherNestedElements()`. Lässt sich die frische Kopie nicht laden, wird der Reorder mit
+  `reorder_skipped_stale_entry` **abgebrochen statt geraten**; die bereits angewendeten Patches
+  bleiben gültig und werden normal zurückgemeldet.
+- Keine Migration, `schemaVersion` bleibt `1.5.0`. Alle Änderungen sind additiv; bestehende
+  Response-Felder wurden nicht umbenannt.
+
+## 0.21.1 - 2026-07-25
+
+> Behebt die Klasse von Ausfällen, bei denen das Plugin nach einem Self-Update funktionsfähig
+> installiert war und trotzdem nichts mehr tat. Ursache ist **kein** Fehler in der Update-Kette,
+> sondern eine Eigenschaft von Craft: Plugin-Settings liegen in der Project Config. Läuft die
+> Installation mit `allowAdminChanges = false` — der Produktions-Standard — schreibt
+> `savePluginSettings()` nur in die `plugins`-Tabelle, und der auf jedes Self-Update folgende
+> `php craft up` → `project-config/apply` bügelt die YAML-Werte darüber. Auf der
+> Pilot-Installation standen nach `0.20.1 → 0.21.0` alle fünf von `/setup-blog` geschriebenen
+> Handles wieder auf ihren Klassen-Defaults (`blog`, `pages`, `body`, `''`, `''`), die dort
+> nichts auflösen. `/ping` meldete `sections_ok` und `fields_ok` vollständig `false`,
+> `/entries` lief in ein 422 — und `/entry` und `/page` überlebten nur, weil der Worker bei
+> `section_not_found` reaktiv `/setup-blog` nachfeuert. Alles, was an diesem Self-Heal
+> vorbeiläuft, war schlicht tot. Ein erneuter `/setup-blog`-Aufruf repariert das zwar, aber
+> nur bis zum nächsten Update — deshalb löst v0.21.1 das Problem dort, wo es dauerhaft
+> verschwindet: beim Lesen.
+
+### Fixed
+- **Kritisch — alle Endpoints arbeiten mit aufgelösten statt mit rohen Handle-Settings.**
+  Neue private Resolver im `ApiController` (`resolvedBlogSectionHandle()`,
+  `resolvedPagesSectionHandle()`, `resolvedBodyFieldHandle()`, `resolvedImageFieldHandle()`,
+  `resolvedAssetVolumeHandle()`) lösen je Handle in fester Reihenfolge auf: expliziter
+  Request-Parameter → Plugin-Setting, **sofern es auf ein existierendes Objekt zeigt** →
+  Deon-Bootstrap-Handle (`deonBlog` / `deonPages` / `deonBody` / `deonFeaturedImage`) → `null`.
+  Damit ist ein Setting ab sofort eine *Präferenz*, kein Fakt: ein verlorenes Setting kostet
+  höchstens noch die Präferenz, nie die Funktion. Betroffen sind `/ping`, `/entries`, `/entry`,
+  `/page`, `/asset`, der FAQ-Inject und der Restore-Point-Snapshot. Die Auflösung wird pro
+  Request gecacht.
+- **`null` heißt 422, nicht „irgendwas bauen".** Löst kein Kandidat auf, existiert das Ziel
+  wirklich nicht — dann antwortet der Endpoint mit einem sauberen, benannten Fehler
+  (`/asset` etwa mit `asset_volume_not_configured` plus Hinweis), statt eine halbfertige
+  Seite zu erzeugen. Der Volume-Resolver spiegelt exakt die Ableitung aus `/setup-blog`
+  (Restriktion des Deon-Bildfelds → erstes vorhandenes Volume) und legt wie dort **nie** selbst
+  ein Volume an, weil Filesystem und Storage hosting-abhängig sind.
+- **`sections_ok` / `fields_ok` in `/ping` prüfen jetzt die aufgelösten Handles.** Ein
+  zurückgesetztes Setting erscheint dort nicht mehr als „Section fehlt". `false` bedeutet ab
+  v0.21.1 verlässlich, dass das Objekt tatsächlich nicht existiert.
+
+### Added
+- **Capability `handle_fallback`** in `/ping`. Der Worker darf daraus schließen, dass
+  `sections_ok` / `fields_ok` bei dieser Plugin-Version echte Existenz-Aussagen sind.
+- **`/ping` liefert additiv `handles` und `handles_repaired`.** `handles` nennt die in diesem
+  Request tatsächlich benutzten Handles (`blog_section`, `pages_section`, `body_field`,
+  `featured_image_field`, `asset_volume`), `handles_repaired` die Setting-Properties, die von
+  den aufgelösten Werten abwichen und zurückgeschrieben wurden. Ein nicht-leeres
+  `handles_repaired` direkt nach einem Update ist der Beleg für den Project-Config-Revert —
+  kein Fehler. Beide Felder sind rein additiv; ältere Worker ignorieren sie.
+- **Opportunistische Selbstheilung der Settings.** `/ping` schreibt abgedriftete Handles per
+  `saveSettingsWithoutBootstrap()` zurück. Ausdrücklich *best effort*: schlägt das fehl oder
+  wird es beim nächsten `craft up` erneut überschrieben, ist das kein Fehlerfall — die
+  Endpoints laufen ohnehin über die Resolver. Die Methode wirft nie, sie loggt via
+  `Craft::warning()`.
+
+### Notes
+- Keine Migration, `schemaVersion` bleibt `1.5.0`. Alle Änderungen sind additiv;
+  `/setup-blog` liest bewusst weiterhin die **rohen** Settings, weil genau dort die Abweichung
+  erkannt werden muss, um `settings_updated` zu berechnen.
+
 ## 0.21.0 - 2026-07-24
 
 > Schließt die letzte offene Lücke der Copy-&-Rebuild-Vision: Die **Startseite** war bis hierher
