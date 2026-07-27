@@ -86,6 +86,194 @@ class ApiController extends Controller
     }
 
     /**
+     * =================================================================
+     * Handle-Aufloesung mit Fallback (v0.21.1)
+     * =================================================================
+     * Die fuenf Handle-Settings (blogSectionHandle, pagesSectionHandle,
+     * blogBodyFieldHandle, featuredImageFieldHandle, assetVolumeHandle)
+     * sind KEINE verlaessliche Quelle der Wahrheit. Craft legt
+     * Plugin-Settings im Project Config ab; laeuft auf der Installation
+     * `allowAdminChanges = false` (der Produktions-Standard), schreibt
+     * savePluginSettings() nur in die `plugins`-Tabelle, und der naechste
+     * `php craft up` -> `project-config/apply` buegelt die YAML-Werte
+     * darueber.
+     *
+     * Genau das ist beim Self-Update 0.20.1 -> 0.21.0 auf der
+     * Pilot-Installation passiert: alle fuenf von /setup-blog
+     * geschriebenen Handles standen danach wieder auf ihren
+     * Klassen-Defaults ('blog', 'pages', 'body', '', ''), die dort
+     * nichts aufloesen. /ping meldete sections_ok + fields_ok komplett
+     * false, /entries lief in ein 422, und /entry + /page haben nur
+     * ueberlebt, weil der Worker bei `section_not_found` reaktiv
+     * /setup-blog nachfeuert. Alles, was den Worker-Self-Heal nicht
+     * passiert, war schlicht tot.
+     *
+     * Konsequenz und Regel ab v0.21.1: Ein Setting ist eine *Praeferenz*,
+     * kein Fakt. Loest es nicht auf, faellt die Aufloesung auf die
+     * Deon-eigenen Bootstrap-Handles zurueck, die /setup-blog anlegt.
+     * Damit funktionieren alle Endpoints auch mit vollstaendig
+     * zurueckgesetzten Settings weiter — ein verlorenes Setting kostet
+     * dann hoechstens noch die Praeferenz, nie die Funktion.
+     *
+     * Aufloesungsreihenfolge je Handle:
+     *   1. expliziter Request-Parameter (nur wo der Endpoint einen kennt)
+     *   2. Plugin-Setting, sofern es auf ein existierendes Objekt zeigt
+     *   3. Deon-Bootstrap-Handle (deonBlog / deonPages / deonBody /
+     *      deonFeaturedImage), sofern vorhanden
+     *   4. null  ->  der Endpoint antwortet mit einem sauberen 422 statt
+     *      mit einer halbfertigen Seite
+     *
+     * Die Aufloesung wird pro Request gecacht, damit die wiederholten
+     * Aufrufe innerhalb einer Action keine zusaetzlichen Service-Lookups
+     * kosten.
+     */
+    private array $resolvedHandles = [];
+
+    private function resolveHandleCached(string $key, callable $resolver): ?string
+    {
+        if (!array_key_exists($key, $this->resolvedHandles)) {
+            $this->resolvedHandles[$key] = $resolver();
+        }
+        return $this->resolvedHandles[$key];
+    }
+
+    /** Section-Handle fuer Blog-Entries: Setting > deonBlog > null. */
+    private function resolvedBlogSectionHandle(): ?string
+    {
+        return $this->resolveHandleCached('blogSection', function (): ?string {
+            $settings = Plugin::getInstance()->getSettings();
+            foreach ([$settings->blogSectionHandle, self::DEON_BLOG_SECTION_HANDLE] as $candidate) {
+                if (!empty($candidate) && $this->sectionsService()->getSectionByHandle((string)$candidate)) {
+                    return (string)$candidate;
+                }
+            }
+            return null;
+        });
+    }
+
+    /** Section-Handle fuer Seiten: Setting > deonPages > Blog-Section > null. */
+    private function resolvedPagesSectionHandle(): ?string
+    {
+        return $this->resolveHandleCached('pagesSection', function (): ?string {
+            $settings = Plugin::getInstance()->getSettings();
+            foreach ([$settings->pagesSectionHandle, self::DEON_PAGES_SECTION_HANDLE] as $candidate) {
+                if (!empty($candidate) && $this->sectionsService()->getSectionByHandle((string)$candidate)) {
+                    return (string)$candidate;
+                }
+            }
+            // Letzte Stufe wie bisher in /ping und /page: die Blog-Section
+            // als Seiten-Ziel, statt gar nichts zu liefern.
+            return $this->resolvedBlogSectionHandle();
+        });
+    }
+
+    /** Feld-Handle fuer den Artikel-Body: Setting > deonBody > null. */
+    private function resolvedBodyFieldHandle(): ?string
+    {
+        return $this->resolveHandleCached('bodyField', function (): ?string {
+            $settings = Plugin::getInstance()->getSettings();
+            foreach ([$settings->blogBodyFieldHandle, self::DEON_BODY_FIELD_HANDLE] as $candidate) {
+                if (!empty($candidate) && Craft::$app->getFields()->getFieldByHandle((string)$candidate)) {
+                    return (string)$candidate;
+                }
+            }
+            return null;
+        });
+    }
+
+    /** Feld-Handle fuer das Featured Image: Setting > deonFeaturedImage > null. */
+    private function resolvedImageFieldHandle(): ?string
+    {
+        return $this->resolveHandleCached('imageField', function (): ?string {
+            $settings = Plugin::getInstance()->getSettings();
+            foreach ([$settings->featuredImageFieldHandle, self::DEON_IMAGE_FIELD_HANDLE] as $candidate) {
+                if (!empty($candidate) && Craft::$app->getFields()->getFieldByHandle((string)$candidate)) {
+                    return (string)$candidate;
+                }
+            }
+            return null;
+        });
+    }
+
+    /**
+     * Volume-Handle fuer Bild-Uploads: Setting > das Volume, auf das das
+     * Deon-Bildfeld beschraenkt ist > erstes vorhandenes Volume > null.
+     * Die mittlere Stufe spiegelt exakt die Ableitung in actionSetupBlog();
+     * ein Volume wird hier wie dort NIE selbst angelegt (Filesystem/Storage
+     * ist hosting-abhaengig).
+     */
+    private function resolvedAssetVolumeHandle(): ?string
+    {
+        return $this->resolveHandleCached('assetVolume', function (): ?string {
+            $volumes = Craft::$app->getVolumes();
+            $settings = Plugin::getInstance()->getSettings();
+            if (!empty($settings->assetVolumeHandle) && $volumes->getVolumeByHandle((string)$settings->assetVolumeHandle)) {
+                return (string)$settings->assetVolumeHandle;
+            }
+            $imageHandle = $this->resolvedImageFieldHandle();
+            if ($imageHandle !== null) {
+                $field = Craft::$app->getFields()->getFieldByHandle($imageHandle);
+                if ($field instanceof AssetsField
+                    && $field->restrictLocation
+                    && !empty($field->restrictedLocationSource)
+                    && str_starts_with((string)$field->restrictedLocationSource, 'volume:')) {
+                    $vol = $volumes->getVolumeByUid(substr((string)$field->restrictedLocationSource, 7));
+                    if ($vol) {
+                        return (string)$vol->handle;
+                    }
+                }
+            }
+            $first = $volumes->getAllVolumes()[0] ?? null;
+            return $first ? (string)$first->handle : null;
+        });
+    }
+
+    /** Setting-Property => aufgeloester Handle (null = nichts aufloesbar). */
+    private function resolvedHandleMap(): array
+    {
+        return [
+            'blogSectionHandle' => $this->resolvedBlogSectionHandle(),
+            'pagesSectionHandle' => $this->resolvedPagesSectionHandle(),
+            'blogBodyFieldHandle' => $this->resolvedBodyFieldHandle(),
+            'featuredImageFieldHandle' => $this->resolvedImageFieldHandle(),
+            'assetVolumeHandle' => $this->resolvedAssetVolumeHandle(),
+        ];
+    }
+
+    /**
+     * Schreibt abgedriftete Handles zurueck in die Settings — best effort.
+     * Schlaegt der Schreibvorgang fehl oder wird er (read-only Project
+     * Config) beim naechsten `craft up` wieder zurueckgesetzt, ist das
+     * ausdruecklich KEIN Fehlerfall: die Endpoints arbeiten dank der
+     * Resolver ohnehin mit den aufgeloesten Werten. Deshalb wird hier nie
+     * geworfen, sondern nur zurueckgemeldet, was repariert wurde.
+     *
+     * @return string[] Namen der reparierten Setting-Properties
+     */
+    private function persistResolvedHandles(): array
+    {
+        $settings = Plugin::getInstance()->getSettings();
+        $updates = [];
+        foreach ($this->resolvedHandleMap() as $property => $resolved) {
+            if ($resolved !== null && (string)$settings->$property !== $resolved) {
+                $updates[$property] = $resolved;
+            }
+        }
+        if (empty($updates)) {
+            return [];
+        }
+        try {
+            Plugin::getInstance()->saveSettingsWithoutBootstrap($updates);
+        } catch (\Throwable $e) {
+            Craft::warning(
+                'Deon AI: Handle-Settings konnten nicht persistiert werden (' . $e->getMessage() . ') — Endpoints laufen weiter ueber die Fallback-Aufloesung.',
+                __METHOD__
+            );
+        }
+        return array_keys($updates);
+    }
+
+    /**
      * Verhindert "Eintrag ohne Titel" im CP: Craft überschreibt jeden von uns
      * gesetzten Titel automatisch mit leer/berechnet, sobald der Entry-Type
      * kein Titel-Feld hat (craft\elements\Entry::updateTitle(), läuft
@@ -115,6 +303,10 @@ class ApiController extends Controller
         $settings = Plugin::getInstance()->getSettings();
         $version = Plugin::getInstance()->getVersion();
         [$selfUpdateCapable] = $this->selfUpdatePreflight();
+        // v0.21.1 — abgedriftete Handle-Settings hier reparieren, solange der
+        // Worker /ping ohnehin bei jedem Publish-Lauf anfasst. Rein additiv:
+        // schlaegt das fehl, laufen alle Endpoints trotzdem ueber die Resolver.
+        $repairedHandles = $this->persistResolvedHandles();
 
         return $this->asJson([
             'ok' => true,
@@ -147,26 +339,54 @@ class ApiController extends Controller
                 // Klonquelle), /site-inventory liefert Renderbarkeit + Block-Felder
                 // je Section, damit der Worker ein Ziel deterministisch waehlen kann.
                 'clone_into_section', 'site_inventory_targets',
+                // v0.21.1 — jeder Endpoint loest seine Handles selbst auf und
+                // faellt auf die deon*-Bootstrap-Handles zurueck, wenn ein
+                // Setting leer ist oder ins Leere zeigt. Der Worker darf daraus
+                // schliessen, dass sections_ok/fields_ok = false hier wirklich
+                // "existiert nicht" heisst und nicht "Setting verloren".
+                'handle_fallback',
+                // v0.22.0 — "Sektionen hinzufuegen/entfernen"-Teil der Copy-&-
+                // Rebuild-Vision. /section-catalog sagt dem Worker, WELCHE
+                // Block-Typen (Skelette) ein Matrix-Feld ueberhaupt aufnehmen
+                // darf und welche Textfelder darin befuellbar sind; op:"add"
+                // legt einen solchen Block an, op:"remove" nimmt ihn per
+                // Soft-Delete strukturell raus (rollback-bar).
+                'section_catalog', 'entry_section_add', 'entry_section_remove',
             ],
+            // v0.21.1 — gegen die AUFGELOESTEN Handles pruefen, nicht gegen die
+            // rohen Settings. Ein zurueckgesetztes Setting darf hier nicht mehr
+            // als "Section fehlt" erscheinen, solange deonBlog/deonPages liegen.
             'sections_ok' => [
-                'blog' => (bool)$this->sectionsService()->getSectionByHandle($settings->blogSectionHandle),
-                'pages' => (bool)$this->sectionsService()->getSectionByHandle($settings->pagesSectionHandle ?: $settings->blogSectionHandle),
+                'blog' => $this->resolvedBlogSectionHandle() !== null,
+                'pages' => $this->resolvedPagesSectionHandle() !== null,
             ],
             // Echte Handle-Existenz, nicht nur "ist das Setting nicht leer" —
             // ein Setting kann auf einen längst gelöschten Feld-Handle zeigen.
             'fields_ok' => [
-                'body' => (bool)Craft::$app->getFields()->getFieldByHandle($settings->blogBodyFieldHandle),
+                'body' => $this->resolvedBodyFieldHandle() !== null,
                 // assetVolumeHandle MUSS mitgeprüft werden — /entry und /page hängen
                 // Featured Images nur an, wenn beide Settings gesetzt sind (siehe
                 // dortiges empty(featuredImageFieldHandle)||empty(assetVolumeHandle)).
                 // Ohne diese Prüfung meldet ping fälschlich true, obwohl Bild-Uploads
                 // faktisch nie ausgeführt werden — und der Worker-Self-Heal ruft
                 // setup-blog dann nie erneut auf, weil er genau dieses Flag prüft.
-                'featured_image' => !empty($settings->featuredImageFieldHandle)
-                    && (bool)Craft::$app->getFields()->getFieldByHandle($settings->featuredImageFieldHandle)
-                    && !empty($settings->assetVolumeHandle)
-                    && (bool)Craft::$app->getVolumes()->getVolumeByHandle($settings->assetVolumeHandle),
+                'featured_image' => $this->resolvedImageFieldHandle() !== null
+                    && $this->resolvedAssetVolumeHandle() !== null,
             ],
+            // v0.21.1 — welche Handles dieser Request tatsaechlich benutzt.
+            // Additiv; aeltere Worker ignorieren das Feld.
+            'handles' => [
+                'blog_section' => $this->resolvedBlogSectionHandle(),
+                'pages_section' => $this->resolvedPagesSectionHandle(),
+                'body_field' => $this->resolvedBodyFieldHandle(),
+                'featured_image_field' => $this->resolvedImageFieldHandle(),
+                'asset_volume' => $this->resolvedAssetVolumeHandle(),
+            ],
+            // Welche Settings in DIESEM Request von den aufgeloesten Werten
+            // abwichen und zurueckgeschrieben wurden. Nicht leer nach einem
+            // `craft up`, das die Project Config drueberbuegelt hat — dann ist
+            // das der Beleg fuer den Revert, nicht fuer einen Fehler.
+            'handles_repaired' => $repairedHandles,
             'nav' => [
                 'verbb' => $this->isVerbbNavigationInstalled(),
                 'editable' => $this->isVerbbNavigationInstalled() && (bool)$settings->allowNavEdit,
@@ -385,8 +605,14 @@ class ApiController extends Controller
             return $this->asJson(['ok' => false, 'error' => 'title + body_html required'])->setStatusCode(400);
         }
 
-        $sectionHandle = !empty($body['section']) ? (string)$body['section'] : $settings->blogSectionHandle;
-        $bodyFieldHandle = !empty($body['body_field']) ? (string)$body['body_field'] : $settings->blogBodyFieldHandle;
+        // v0.21.1 — Request-Param > aufgeloester Handle. Der rohe Setting-Wert
+        // wird nur noch als letzte Stufe fuer die Fehlermeldung mitgefuehrt.
+        $sectionHandle = !empty($body['section'])
+            ? (string)$body['section']
+            : (string)($this->resolvedBlogSectionHandle() ?? $settings->blogSectionHandle);
+        $bodyFieldHandle = !empty($body['body_field'])
+            ? (string)$body['body_field']
+            : (string)($this->resolvedBodyFieldHandle() ?? $settings->blogBodyFieldHandle);
 
         $section = $this->sectionsService()->getSectionByHandle($sectionHandle);
         if (!$section) {
@@ -417,9 +643,9 @@ class ApiController extends Controller
                 'bodyFieldHandle' => $bodyFieldHandle,
                 'bodyValue' => $this->safeFieldString($entry, $bodyFieldHandle),
             ];
-            if (!empty($settings->featuredImageFieldHandle)) {
-                $beforeState['imageFieldHandle'] = $settings->featuredImageFieldHandle;
-                $beforeState['imageAssetIds'] = $this->safeFieldAssetIds($entry, $settings->featuredImageFieldHandle);
+            if (($imageFieldHandle = $this->resolvedImageFieldHandle()) !== null) {
+                $beforeState['imageFieldHandle'] = $imageFieldHandle;
+                $beforeState['imageAssetIds'] = $this->safeFieldAssetIds($entry, $imageFieldHandle);
             }
             $targetEntryType = $entry->getType();
         } else {
@@ -453,19 +679,19 @@ class ApiController extends Controller
 
         // Featured Image (fail-soft: Volume/Feld nicht konfiguriert oder Upload
         // fehlgeschlagen → Entry trotzdem ohne Bild speichern).
-        if (!empty($settings->featuredImageFieldHandle) && !empty($settings->assetVolumeHandle)) {
+        if ($this->resolvedImageFieldHandle() !== null && $this->resolvedAssetVolumeHandle() !== null) {
             $assetId = null;
             if (!empty($body['asset_id'])) {
                 $assetId = (int)$body['asset_id'];
             } elseif (!empty($body['image_url'])) {
                 $bytes = $this->fetchUrlBytes((string)$body['image_url']);
                 if ($bytes !== null) {
-                    $assetId = $this->createAssetFromBytes($bytes, basename((string)$body['image_url']) ?: 'deon-ai-image.jpg', $settings->assetVolumeHandle);
+                    $assetId = $this->createAssetFromBytes($bytes, basename((string)$body['image_url']) ?: 'deon-ai-image.jpg', (string)$this->resolvedAssetVolumeHandle());
                 }
             }
             if ($assetId) {
                 try {
-                    $entry->setFieldValue($settings->featuredImageFieldHandle, [$assetId]);
+                    $entry->setFieldValue((string)$this->resolvedImageFieldHandle(), [$assetId]);
                 } catch (\Throwable $e) {
                     // Feld-Handle falsch konfiguriert — Entry trotzdem speichern.
                 }
@@ -483,9 +709,9 @@ class ApiController extends Controller
             'bodyFieldHandle' => $bodyFieldHandle,
             'bodyValue' => $this->safeFieldString($entry, $bodyFieldHandle),
         ];
-        if (!empty($settings->featuredImageFieldHandle)) {
-            $afterState['imageFieldHandle'] = $settings->featuredImageFieldHandle;
-            $afterState['imageAssetIds'] = $this->safeFieldAssetIds($entry, $settings->featuredImageFieldHandle);
+        if (($imageFieldHandle = $this->resolvedImageFieldHandle()) !== null) {
+            $afterState['imageFieldHandle'] = $imageFieldHandle;
+            $afterState['imageAssetIds'] = $this->safeFieldAssetIds($entry, $imageFieldHandle);
         }
         $changeId = $this->logChange('entry', (string)$entry->id, $beforeState, $afterState, isset($body['note']) ? (string)$body['note'] : null);
 
@@ -506,7 +732,8 @@ class ApiController extends Controller
     {
         $this->requireDeonKey();
         $settings = Plugin::getInstance()->getSettings();
-        $sectionHandle = (string)(Craft::$app->getRequest()->getQueryParam('section') ?: $settings->blogSectionHandle);
+        $sectionHandle = (string)(Craft::$app->getRequest()->getQueryParam('section')
+            ?: ($this->resolvedBlogSectionHandle() ?? $settings->blogSectionHandle));
         $limit = min((int)(Craft::$app->getRequest()->getQueryParam('limit') ?: 50), 200);
 
         $section = $this->sectionsService()->getSectionByHandle($sectionHandle);
@@ -551,8 +778,13 @@ class ApiController extends Controller
         $settings = Plugin::getInstance()->getSettings();
         $body = Craft::$app->getRequest()->getBodyParams();
 
-        if (empty($settings->assetVolumeHandle)) {
-            return $this->asJson(['ok' => false, 'error' => 'asset_volume_not_configured'])->setStatusCode(422);
+        $volumeHandle = $this->resolvedAssetVolumeHandle();
+        if ($volumeHandle === null) {
+            return $this->asJson([
+                'ok' => false,
+                'error' => 'asset_volume_not_configured',
+                'hint' => 'Kein Asset-Volume in Craft vorhanden. Volume anlegen, danach POST /deon-ai/setup-blog.',
+            ])->setStatusCode(422);
         }
 
         $filename = (string)($body['filename'] ?? 'deon-ai-image.jpg');
@@ -571,12 +803,12 @@ class ApiController extends Controller
             return $this->asJson(['ok' => false, 'error' => 'image_url oder data_base64 erforderlich'])->setStatusCode(400);
         }
 
-        $assetId = $this->createAssetFromBytes($bytes, $filename, $settings->assetVolumeHandle);
+        $assetId = $this->createAssetFromBytes($bytes, $filename, $volumeHandle);
         if (!$assetId) {
             return $this->asJson([
                 'ok' => false,
                 'error' => 'volume_not_found_or_save_failed',
-                'hint' => 'Volume-Handle "' . $settings->assetVolumeHandle . '" prüfen.',
+                'hint' => 'Volume-Handle "' . $volumeHandle . '" prüfen.',
             ])->setStatusCode(422);
         }
 
@@ -651,7 +883,9 @@ class ApiController extends Controller
         if ($faqHtml === '') {
             return $this->asJson(['ok' => false, 'error' => 'faq_html required'])->setStatusCode(400);
         }
-        $bodyFieldHandle = !empty($body['body_field']) ? (string)$body['body_field'] : $settings->blogBodyFieldHandle;
+        $bodyFieldHandle = !empty($body['body_field'])
+            ? (string)$body['body_field']
+            : (string)($this->resolvedBodyFieldHandle() ?? $settings->blogBodyFieldHandle);
 
         $entry = Entry::find()->uri($uri)->status(null)->one();
         if (!$entry) {
@@ -726,7 +960,7 @@ class ApiController extends Controller
 
         $sectionHandle = !empty($body['section'])
             ? (string)$body['section']
-            : (!empty($settings->pagesSectionHandle) ? $settings->pagesSectionHandle : $settings->blogSectionHandle);
+            : (string)($this->resolvedPagesSectionHandle() ?? ($settings->pagesSectionHandle ?: $settings->blogSectionHandle));
 
         $section = $this->sectionsService()->getSectionByHandle($sectionHandle);
         if (!$section) {
@@ -768,30 +1002,30 @@ class ApiController extends Controller
         $entry->enabled = (($body['status'] ?? 'disabled') === 'live');
 
         try {
-            $entry->setFieldValue($settings->blogBodyFieldHandle, $html);
+            $entry->setFieldValue((string)($this->resolvedBodyFieldHandle() ?? $settings->blogBodyFieldHandle), $html);
         } catch (\Throwable $e) {
             return $this->asJson([
                 'ok' => false,
                 'error' => 'body_field_not_found',
-                'hint' => 'Feld-Handle "' . $settings->blogBodyFieldHandle . '" existiert im Entry-Type nicht.',
+                'hint' => 'Feld-Handle "' . (string)($this->resolvedBodyFieldHandle() ?? $settings->blogBodyFieldHandle) . '" existiert im Entry-Type nicht.',
             ])->setStatusCode(422);
         }
 
         // Featured Image (fail-soft: Volume/Feld nicht konfiguriert oder Upload
         // fehlgeschlagen → Seite trotzdem ohne Bild speichern).
-        if (!empty($settings->featuredImageFieldHandle) && !empty($settings->assetVolumeHandle)) {
+        if ($this->resolvedImageFieldHandle() !== null && $this->resolvedAssetVolumeHandle() !== null) {
             $assetId = null;
             if (!empty($body['asset_id'])) {
                 $assetId = (int)$body['asset_id'];
             } elseif (!empty($body['image_url'])) {
                 $bytes = $this->fetchUrlBytes((string)$body['image_url']);
                 if ($bytes !== null) {
-                    $assetId = $this->createAssetFromBytes($bytes, basename((string)$body['image_url']) ?: 'deon-ai-image.jpg', $settings->assetVolumeHandle);
+                    $assetId = $this->createAssetFromBytes($bytes, basename((string)$body['image_url']) ?: 'deon-ai-image.jpg', (string)$this->resolvedAssetVolumeHandle());
                 }
             }
             if ($assetId) {
                 try {
-                    $entry->setFieldValue($settings->featuredImageFieldHandle, [$assetId]);
+                    $entry->setFieldValue((string)$this->resolvedImageFieldHandle(), [$assetId]);
                 } catch (\Throwable $e) {
                     // Feld-Handle falsch konfiguriert — Seite trotzdem speichern.
                 }
@@ -2048,6 +2282,288 @@ TWIG;
     }
 
     /**
+     * v0.22.0 — Block-Typ-Katalog ("welche Sektions-Skelette gibt es?").
+     *
+     * Das ist die Voraussetzung fuer op:"add": /site-inventory sagt nur, DASS eine
+     * Section ein Matrix-/Neo-Feld hat, aber nicht, welche Block-Typen dort erlaubt
+     * sind und welche Felder in so einem Block stecken. Ohne diese Liste kann Deon AI
+     * keinen Block anlegen, weil block_type ein existierender Handle sein MUSS.
+     *
+     * Zwei Routen, ein Handler:
+     *   GET /deon-ai/section-catalog        — Site-Scope, ueber alle Sections, ohne
+     *                                         Beispielinhalte (feste, kleine Kosten).
+     *   GET /deon-ai/section-catalog/<id>   — Entry-Scope: nur die Block-Felder DIESES
+     *                                         Entries, dafuer mit je einem Beispiel-
+     *                                         Block pro Typ (falls im Entry vorhanden).
+     *                                         Damit sieht die AI, wie ein Skelett beim
+     *                                         Kunden tatsaechlich befuellt aussieht.
+     *
+     * Craft 4 vs 5 nach Regel 1 ueber die Methode aufloesen, nie ueber version_compare:
+     * Craft 5 Matrix -> getEntryTypes() (EntryType), Craft 4 Matrix -> getBlockTypes()
+     * (MatrixBlockType). Beide haben handle/name/getFieldLayout().
+     */
+    public function actionSectionCatalog(?int $id = null): Response
+    {
+        $this->requireDeonKey();
+
+        $entry = null;
+        if ($id !== null) {
+            $entry = Entry::find()->id($id)->status(null)->one();
+            if (!$entry) {
+                return $this->asJson(['ok' => false, 'error' => 'not_found'])->setStatusCode(404);
+            }
+        }
+
+        $blockFields = [];
+
+        if ($entry !== null) {
+            $layout = $entry->getFieldLayout();
+            $fields = $layout ? $layout->getCustomFields() : [];
+            foreach ($fields as $f) {
+                if ($f === null || (!$f instanceof MatrixField && !$this->isNeoField($f))) {
+                    continue;
+                }
+                $blockFields[] = $this->describeBlockField($f, $entry);
+            }
+        } else {
+            // Site-Scope: ueber alle Sections/Entry-Types, jedes Block-Feld nur einmal.
+            $seen = [];
+            foreach ($this->sectionsService()->getAllSections() as $section) {
+                try {
+                    $ets = $section->getEntryTypes();
+                } catch (\Throwable $e) {
+                    continue;
+                }
+                foreach ($ets as $et) {
+                    $etLayout = $et->getFieldLayout();
+                    $fields = $etLayout ? $etLayout->getCustomFields() : [];
+                    foreach ($fields as $f) {
+                        if ($f === null || (!$f instanceof MatrixField && !$this->isNeoField($f))) {
+                            continue;
+                        }
+                        $key = (string)$f->handle;
+                        if (isset($seen[$key])) {
+                            $seen[$key]['used_in'][] = $section->handle . ':' . $et->handle;
+                            continue;
+                        }
+                        $desc = $this->describeBlockField($f, null);
+                        $desc['used_in'] = [$section->handle . ':' . $et->handle];
+                        $seen[$key] = $desc;
+                    }
+                }
+            }
+            $blockFields = array_values($seen);
+        }
+
+        return $this->asJson([
+            'ok' => true,
+            'scope' => $entry !== null ? 'entry' : 'site',
+            'entry_id' => $entry?->id,
+            'section_handle' => $entry ? $entry->getSection()?->handle : null,
+            'entry_type' => $entry ? $entry->getType()->handle : null,
+            'block_fields' => $blockFields,
+            'plugin_version' => Plugin::getInstance()->getVersion(),
+        ]);
+    }
+
+    /**
+     * Ein Matrix-/Neo-Feld als Katalogeintrag beschreiben. $entry != null => es werden
+     * zusaetzlich Beispielbloecke aus genau diesem Entry mitgegeben.
+     */
+    private function describeBlockField(mixed $field, ?Entry $entry): array
+    {
+        $isNeo = $this->isNeoField($field);
+
+        // Beispiel-Bloecke des Entries nach Block-Typ-Handle indizieren (erster gewinnt).
+        $samples = [];
+        if ($entry !== null) {
+            try {
+                $blocks = $this->blockQueryAll($entry->getFieldValue((string)$field->handle));
+            } catch (\Throwable $e) {
+                $blocks = [];
+            }
+            foreach ($blocks as $b) {
+                try {
+                    $typeHandle = (string)($b->getType()->handle ?? '');
+                } catch (\Throwable $e) {
+                    continue;
+                }
+                if ($typeHandle === '' || isset($samples[$typeHandle])) {
+                    continue;
+                }
+                $samples[$typeHandle] = [
+                    'block_id' => (int)($b->id ?? 0),
+                    'enabled' => (bool)($b->enabled ?? true),
+                    'values' => $this->describeBlockValues($b),
+                ];
+            }
+        }
+
+        $types = [];
+        foreach ($this->matrixBlockTypes($field) as $bt) {
+            $handle = (string)($bt->handle ?? '');
+            if ($handle === '') {
+                continue;
+            }
+            // hasTitleField gibt es nur in Craft 5 (EntryType). Craft-4-MatrixBlocks
+            // haben ueberhaupt keinen Titel — dann ist die Frage gegenstandslos.
+            $hasTitle = property_exists($bt, 'hasTitleField')
+                ? ((bool)$bt->hasTitleField || !empty($bt->titleFormat))
+                : null;
+            $types[] = [
+                'handle' => $handle,
+                'name' => (string)($bt->name ?? $handle),
+                'has_title_field' => $hasTitle,
+                // Neo-Bloecke koennen Kinder haben und werden ueber die Neo-API
+                // angelegt — deshalb hier ehrlich false statt einem Fehler beim Write.
+                'can_add' => !$isNeo,
+                'fields' => $this->describeBlockTypeFields($bt),
+                'sample' => $samples[$handle] ?? null,
+            ];
+        }
+
+        return [
+            'field_handle' => (string)$field->handle,
+            'field_name' => (string)($field->name ?? $field->handle),
+            'field_type' => $isNeo ? 'neo' : 'matrix',
+            'can_add' => !$isNeo,
+            'block_types' => $types,
+        ];
+    }
+
+    /**
+     * Block-Typen eines Matrix-/Neo-Feldes, majorversionsunabhaengig (Regel 1).
+     * Craft 5: Matrix::getEntryTypes() -> EntryType[]
+     * Craft 4: Matrix::getBlockTypes() -> MatrixBlockType[]
+     * Neo:     Field::getBlockTypes()  -> benf\neo\models\BlockType[]
+     */
+    private function matrixBlockTypes(mixed $field): array
+    {
+        foreach (['getEntryTypes', 'getBlockTypes'] as $method) {
+            if (!method_exists($field, $method)) {
+                continue;
+            }
+            try {
+                $types = $field->$method();
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if (is_array($types)) {
+                return $types;
+            }
+        }
+        return [];
+    }
+
+    /**
+     * Felder eines Block-Typs beschreiben — inkl. der Angabe, ob Deon AI sie per
+     * op:"set"/op:"add" ueberhaupt beschreiben darf. writable_text spiegelt exakt
+     * isWritableTextField(), damit der Worker nicht raten muss.
+     */
+    private function describeBlockTypeFields(mixed $blockType): array
+    {
+        try {
+            $layout = $blockType->getFieldLayout();
+        } catch (\Throwable $e) {
+            $layout = null;
+        }
+        if ($layout === null) {
+            return [];
+        }
+        try {
+            $fields = $layout->getCustomFields();
+        } catch (\Throwable $e) {
+            return [];
+        }
+
+        $out = [];
+        foreach ($fields as $f) {
+            if ($f === null) {
+                continue;
+            }
+            $cls = get_class($f);
+            $isAsset = $f instanceof AssetsField;
+            $isBlockish = ($f instanceof MatrixField) || $this->isNeoField($f);
+            $isText = !$isAsset && !$isBlockish && (
+                $f instanceof PlainText
+                || $cls === 'craft\\ckeditor\\Field'
+                || $cls === 'craft\\redactor\\Field'
+            );
+            $out[] = [
+                'handle' => (string)$f->handle,
+                'name' => (string)($f->name ?? $f->handle),
+                'class' => $cls,
+                'required' => (bool)($f->required ?? false),
+                // writable_text = sicher per patches[] beschreibbar. Bei allem anderen
+                // entscheidet isWritableTextField() erst am echten Block (der aktuelle
+                // Wert muss string|null sein) — deshalb hier "maybe" statt false.
+                'writable_text' => $isText ? true : ($isAsset || $isBlockish ? false : null),
+                'role_hint' => $this->fieldRoleHint((string)$f->handle),
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Grobe semantische Einordnung eines Feld-Handles (headline/body/cta/media/...).
+     * Reine Heuristik und ausdruecklich nur ein HINWEIS fuer die AI-Seite — die
+     * Schreiblogik haengt an keiner Stelle davon ab.
+     */
+    private function fieldRoleHint(string $handle): ?string
+    {
+        $h = mb_strtolower($handle);
+        $map = [
+            'headline' => ['headline', 'heading', 'title', 'ueberschrift', 'uberschrift', 'h1', 'h2'],
+            'subline' => ['subline', 'subheadline', 'subtitle', 'untertitel', 'kicker', 'eyebrow'],
+            'body' => ['text', 'body', 'content', 'description', 'beschreibung', 'copy', 'inhalt'],
+            'cta_label' => ['buttontext', 'buttonlabel', 'ctatext', 'ctalabel', 'linktext'],
+            'cta_url' => ['buttonurl', 'buttonlink', 'ctaurl', 'ctalink', 'url', 'link'],
+            'media' => ['image', 'bild', 'media', 'asset', 'video', 'icon'],
+        ];
+        foreach ($map as $role => $needles) {
+            foreach ($needles as $needle) {
+                if (str_contains($h, $needle)) {
+                    return $role;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Alle Feldwerte eines Blocks als flaches Handle => Darstellung-Array.
+     * Basis fuer den Katalog-"sample" und fuer den Vorher-Snapshot bei op:"remove".
+     */
+    private function describeBlockValues(mixed $block): array
+    {
+        try {
+            $layout = $block->getFieldLayout();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        if ($layout === null) {
+            return [];
+        }
+        $values = [];
+        try {
+            $fields = $layout->getCustomFields();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        foreach ($fields as $f) {
+            if ($f === null) {
+                continue;
+            }
+            try {
+                $values[(string)$f->handle] = $this->describeFieldValue($f, $block->getFieldValue((string)$f->handle));
+            } catch (\Throwable $e) {
+                $values[(string)$f->handle] = null;
+            }
+        }
+        return $values;
+    }
+
+    /**
      * GET /deon-ai/entry-sections/<id> — strukturierte Block-/Sektionsinhalte
      * eines beliebigen Entries: native Matrix-Felder (Craft 5: verschachtelte
      * Entries, Craft 4: MatrixBlocks) sowie Neo-Felder (spicyweb/craft-neo,
@@ -2177,6 +2693,10 @@ TWIG;
 
         $applied = [];
         $errors = [];
+        // v0.22.0 — merkt sich, in welchen Block-Feldern innerhalb DIESES Requests
+        // schon strukturell eingegriffen wurde (add/remove). Siehe Kommentar an der
+        // Block-Quelle weiter unten.
+        $structuralDirty = [];
         foreach ($patches as $i => $patch) {
             if (!is_array($patch)) {
                 $errors[] = ['index' => $i, 'error' => 'invalid_patch'];
@@ -2195,13 +2715,38 @@ TWIG;
             $blockId = isset($patch['block_id']) ? (int)$patch['block_id'] : 0;
             $blockIndex = isset($patch['block_index']) ? (int)$patch['block_index'] : null;
 
-            if (!in_array($op, ['set', 'disable', 'enable'], true)) {
+            // v0.22.0 — "add"/"remove" schließen genau die Lücke, die der Auftraggeber benannt
+            // hat ("es wurden keine Sektionen entfernt oder neu hinzugefügt"): op:"disable"
+            // blendet eine Sektion nur im Frontend aus, im CP steht sie weiter (ausgegraut) in
+            // der Liste, und eine NEUE Sektion ließ sich bis hierher überhaupt nicht anlegen,
+            // weil op hart auf set|disable|enable begrenzt war.
+            //   add    — legt einen echten Block des gewünschten Skeletts (block_type) an und
+            //            befüllt optional direkt Textfelder. Rollback = Soft-Delete.
+            //   remove — nimmt den Block STRUKTURELL heraus, aber als Soft-Delete
+            //            (deleteElement($el, false)). Der Block verschwindet aus der Seite und
+            //            aus dem CP, bleibt aber mit seiner Ownership-Zeile in der DB und lässt
+            //            sich per Rollback vollständig zurückholen. Damit ist die Forderung
+            //            "Sektionen entfernen" erfüllt, ohne die Regel "nie unwiderruflich
+            //            löschen" zu verletzen.
+            if (!in_array($op, ['set', 'disable', 'enable', 'add', 'remove'], true)) {
                 $errors[] = ['index' => $i, 'error' => 'unknown_op', 'op' => $op];
                 continue;
             }
             if ($op === 'set') {
                 if ($fieldHandle === '' || $subField === '' || !is_string($value)) {
                     $errors[] = ['index' => $i, 'error' => 'field_handle, field und value (string) erforderlich'];
+                    continue;
+                }
+            } elseif ($op === 'add') {
+                if ($fieldHandle === '' || (string)($patch['block_type'] ?? '') === '') {
+                    $errors[] = ['index' => $i, 'error' => 'field_handle und block_type erforderlich'];
+                    continue;
+                }
+            } elseif ($op === 'remove') {
+                // Ohne eine der beiden Adressierungen wäre unklar, WELCHE Sektion rausfliegt —
+                // bei einer destruktiv wirkenden Operation ausdrücklich kein Default.
+                if ($fieldHandle === '' || ($blockId <= 0 && $blockIndex === null)) {
+                    $errors[] = ['index' => $i, 'error' => 'field_handle und block_id (oder block_index) erforderlich'];
                     continue;
                 }
             } elseif ($fieldHandle === '') {
@@ -2217,12 +2762,64 @@ TWIG;
             }
 
             try {
+                // v0.22.0 — Block-Quelle. Wurde in DIESEM Request auf genau diesem Feld schon
+                // strukturell eingegriffen (add/remove), ist der auf $entry memoisierte
+                // Matrix-Feldwert veraltet: der neue Block fehlt, der entfernte steht noch drin,
+                // und block_index ist verschoben. Dann wird eine frische Entry-Kopie NUR ALS
+                // LESEQUELLE geladen (siehe Docblock von reloadEntry()) — $entry selbst bleibt
+                // unangetastet und wird nie gespeichert, das Delta-Save-/deleteOtherNestedElements()-
+                // Risiko aus Regel 3 entsteht dadurch also nicht.
+                $blockSource = $entry;
+                if (!empty($structuralDirty[$fieldHandle])) {
+                    $fresh = $this->reloadEntry($entry);
+                    if ($fresh !== null) {
+                        $blockSource = $fresh;
+                    }
+                }
                 // v0.20.1: blockQueryAll() statt ->all() — ohne status(null) wäre op:"enable"
                 // strukturell unmöglich (ein deaktivierter Block kommt in der Default-Query
                 // nicht zurück -> block_not_found). Siehe Docblock von blockQueryAll().
-                $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
+                $blocks = $this->blockQueryAll($blockSource->getFieldValue($fieldHandle));
             } catch (\Throwable $e) {
                 $errors[] = ['index' => $i, 'error' => 'block_query_failed', 'field_handle' => $fieldHandle];
+                continue;
+            }
+
+            // ── op:"add" ─────────────────────────────────────────────────────────
+            // Muss VOR der Ziel-Auflösung stehen: ein neuer Block hat naturgemäß noch
+            // kein Ziel, braucht aber $blocks (Craft 4: sortOrder = count+1, Craft 5:
+            // optionales Positionieren im Anschluss).
+            if ($op === 'add') {
+                $res = $this->createMatrixBlockElement($entry, $topField, $blocks, $patch);
+                if (!empty($res['error'])) {
+                    $err = ['index' => $i, 'error' => $res['error'], 'field_handle' => $fieldHandle];
+                    if (isset($res['detail'])) {
+                        $err['detail'] = $res['detail'];
+                    }
+                    $errors[] = $err;
+                    continue;
+                }
+                // $before === null => operation_type "creation" im Rollback-Log; der
+                // Rollback ist dann ein Soft-Delete des neu erzeugten Blocks.
+                $this->logChange(
+                    'entry-section-added',
+                    $id . ':' . $fieldHandle . ':' . $res['block_id'],
+                    null,
+                    ['block_type' => $res['block_type'], 'position' => $res['position']],
+                    'entry-sections-patch-add'
+                );
+                $applied[] = [
+                    'field_handle' => $fieldHandle,
+                    'block_id' => $res['block_id'],
+                    'block_type' => $res['block_type'],
+                    'op' => 'add',
+                    'position' => $res['position'],
+                    'position_applied' => $res['position_applied'],
+                    'skipped_fields' => $res['skipped_fields'],
+                ];
+                // Ab hier ist der memoisierte Matrix-Wert auf $entry veraltet — der nächste
+                // Patch auf dieses Feld muss frisch lesen (siehe Block-Quelle oben).
+                $structuralDirty[$fieldHandle] = true;
                 continue;
             }
 
@@ -2240,6 +2837,50 @@ TWIG;
             }
             if ($target === null) {
                 $errors[] = ['index' => $i, 'error' => 'block_not_found', 'field_handle' => $fieldHandle, 'block_id' => $blockId, 'block_index' => $blockIndex];
+                continue;
+            }
+
+            // ── op:"remove" ──────────────────────────────────────────────────────
+            // STRUKTURELLE Entfernung (der Block verschwindet auch im CP aus der Liste),
+            // aber als Soft-Delete: deleteElement($el, false) setzt nur dateDeleted.
+            // Verifiziert gegen Craft-Quelle: weder NestedElementManager::
+            // deleteOtherNestedElements() (Craft 5) noch Matrix::_deleteOtherBlocks()
+            // (Craft 4) queryen mit ->trashed(null) — ein soft-deleteter Block ist für
+            // sie unsichtbar und kann durch einen späteren Reorder/Owner-Save nicht
+            // nachträglich hart gelöscht werden. Rollback = restoreElement().
+            if ($op === 'remove') {
+                $realBlockId = (int)($target->id ?? $blockId);
+                $pos = null;
+                foreach ($blocks as $idx => $b) {
+                    if ((int)($b->id ?? 0) === $realBlockId) {
+                        $pos = $idx;
+                        break;
+                    }
+                }
+                // Snapshot VOR dem Löschen — danach ist der Block über die Default-Query
+                // nicht mehr erreichbar und die Werte wären für den Rollback-Log verloren.
+                $snapshot = $this->snapshotBlock($target, $pos);
+                try {
+                    $okDel = Craft::$app->getElements()->deleteElement($target, false);
+                } catch (\Throwable $e) {
+                    $errors[] = ['index' => $i, 'error' => 'delete_failed', 'message' => $e->getMessage(), 'block_id' => $realBlockId];
+                    continue;
+                }
+                if (!$okDel) {
+                    $errors[] = ['index' => $i, 'error' => 'delete_failed', 'block_id' => $realBlockId];
+                    continue;
+                }
+                $this->logChange(
+                    'entry-section-removed',
+                    $id . ':' . $fieldHandle . ':' . $realBlockId,
+                    $snapshot,
+                    ['deleted' => true],
+                    'entry-sections-patch-remove'
+                );
+                $applied[] = ['field_handle' => $fieldHandle, 'block_id' => $realBlockId, 'op' => 'remove', 'position' => $pos];
+                // Siehe op:"add": der gelöschte Block steckt weiterhin im memoisierten
+                // Feldwert von $entry. Folge-Patches auf dieses Feld lesen ab jetzt frisch.
+                $structuralDirty[$fieldHandle] = true;
                 continue;
             }
 
@@ -2324,9 +2965,32 @@ TWIG;
 
         $reorderResult = null;
         if ($reorderReq !== null) {
-            $reorderResult = $this->applyBlockReorder($entry, $topFields, $reorderReq);
-            if (!empty($reorderResult['error'])) {
-                $errors[] = ['index' => 'reorder', 'error' => $reorderResult['error']];
+            // v0.22.0 — hier ist die Staleness NICHT nur ein Leseproblem, sondern der
+            // gefährlichste Pfad im ganzen Endpoint: applyBlockReorder() baut die
+            // sortOrder-Liste aus dem Feldwert des übergebenen Entries und SPEICHERT
+            // danach. Stünde dort noch der memoisierte Stand von vor einem op:"add",
+            // fehlte der neu erzeugte Block in der sortOrder — und genau nicht gelistete
+            // Blöcke entfernt Crafts deleteOtherNestedElements() (siehe Docblock von
+            // applyBlockReorder()). Der frisch angelegte Block wäre also sofort wieder weg.
+            $reorderEntry = $entry;
+            if (!empty($structuralDirty)) {
+                $fresh = $this->reloadEntry($entry);
+                if ($fresh === null) {
+                    // Bewusst abbrechen statt "es wird schon passen": ein Reorder auf
+                    // veralteter Blockliste ist potenziell destruktiv. Die bereits
+                    // angewendeten Patches bleiben gültig und werden normal zurückgemeldet.
+                    $reorderResult = ['ok' => false, 'error' => 'reorder_skipped_stale_entry'];
+                    $errors[] = ['index' => 'reorder', 'error' => 'reorder_skipped_stale_entry'];
+                    $reorderEntry = null;
+                } else {
+                    $reorderEntry = $fresh;
+                }
+            }
+            if ($reorderEntry !== null) {
+                $reorderResult = $this->applyBlockReorder($reorderEntry, $topFields, $reorderReq);
+                if (!empty($reorderResult['error'])) {
+                    $errors[] = ['index' => 'reorder', 'error' => $reorderResult['error']];
+                }
             }
         }
 
@@ -2338,6 +3002,274 @@ TWIG;
             'errors' => $errors,
             'plugin_version' => Plugin::getInstance()->getVersion(),
         ]);
+    }
+
+    /**
+     * v0.22.0 — legt einen NEUEN Matrix-Block an ("Skelett nehmen und befüllen").
+     *
+     * Bewusst KEIN Umweg über $entry->setFieldValue($handle, ['entries' => …]):
+     * dieser serialisierte Delta-Pfad ist exakt der, der in v0.20.0 zu echtem
+     * Datenverlust geführt hat (Craft behandelt alles Nichtgenannte als gelöscht,
+     * siehe Docblock von applyBlockReorder()). Ein direkter Element-Save kann
+     * strukturell keine bestehenden Blöcke verlieren.
+     *
+     * Craft 5: der Block IST ein Entry. NestedElementTrait::saveOwnership() hängt
+     *          ihn automatisch mit sortOrder = MAX+1 an, wenn sortOrder nicht gesetzt
+     *          ist — deshalb hier bewusst nicht gesetzt.
+     * Craft 4: MatrixBlock::beforeSave() wirft ohne ownerId eine InvalidConfigException,
+     *          und afterSave() schreibt 'sortOrder' => $this->sortOrder ?? 0 —
+     *          es gibt KEIN Auto-Append, sortOrder MUSS gesetzt werden.
+     *
+     * @param Entry $entry Der Owner-Entry (Seite)
+     * @param mixed $topField Matrix-/Neo-Feld
+     * @param array $existingBlocks Aktueller Blockbestand (aus blockQueryAll())
+     * @param array $patch Der Patch-Eintrag mit block_type/fields/position/enabled/title
+     * @return array ['error'=>…, 'detail'=>…] oder ['ok'=>true, 'block_id',
+     *               'block_type', 'position', 'position_applied', 'skipped_fields']
+     */
+    private function createMatrixBlockElement(Entry $entry, mixed $topField, array $existingBlocks, array $patch): array
+    {
+        // Neo verwaltet Blöcke über eine eigene Struktur (level/parent) und einen
+        // eigenen Service — ein blindes new Block() würde dort inkonsistente
+        // Strukturdaten hinterlassen. Entspricht 'can_add' => !$isNeo im Katalog.
+        if ($this->isNeoField($topField)) {
+            return [
+                'error' => 'add_unsupported_field_type',
+                'detail' => 'Neo-Felder unterstützen op:"add" nicht — Neo verwaltet Blöcke über eine eigene Struktur (Level/Parent). Bitte den Block im CP anlegen und danach per op:"set" befüllen.',
+            ];
+        }
+
+        $wanted = (string)($patch['block_type'] ?? '');
+        $blockType = null;
+        $available = [];
+        foreach ($this->matrixBlockTypes($topField) as $bt) {
+            $h = (string)($bt->handle ?? '');
+            if ($h !== '') {
+                $available[] = $h;
+            }
+            if ($h === $wanted) {
+                $blockType = $bt;
+            }
+        }
+        if ($blockType === null) {
+            return [
+                'error' => 'block_type_not_found',
+                'detail' => ['requested' => $wanted, 'available' => $available],
+            ];
+        }
+
+        $enabled = array_key_exists('enabled', $patch) ? (bool)$patch['enabled'] : true;
+        // Regel 1 analog: nicht über die Craft-Version entscheiden, sondern über den
+        // tatsächlichen Typ des Block-Type-Objekts. Craft 5 liefert EntryType,
+        // Craft 4 liefert craft\models\MatrixBlockType.
+        $isCraft5 = $blockType instanceof EntryType;
+
+        if ($isCraft5) {
+            $block = new Entry();
+            $block->fieldId = (int)$topField->id;
+            $block->typeId = (int)$blockType->id;
+            $block->setPrimaryOwner($entry);
+            $block->setOwner($entry);
+            $block->siteId = $entry->siteId;
+            $block->enabled = $enabled;
+            // sortOrder bewusst NICHT setzen -> saveOwnership() hängt hinten an.
+            $title = (string)($patch['title'] ?? '');
+            // Entry::updateTitle() läuft unvermeidbar in beforeSave() und würde einen
+            // gesetzten Titel wieder leeren, wenn der Typ weder Titelfeld noch
+            // titleFormat hat — deshalb nur setzen, wenn er auch überlebt.
+            if ($title !== '' && (!empty($blockType->hasTitleField) || !empty($blockType->titleFormat))) {
+                $block->title = $title;
+            }
+        } else {
+            $cls = 'craft\\elements\\MatrixBlock';
+            if (!class_exists($cls)) {
+                return [
+                    'error' => 'add_unsupported_craft_version',
+                    'detail' => 'Weder craft\\elements\\Entry-Nesting (Craft 5) noch craft\\elements\\MatrixBlock (Craft 4) verfügbar.',
+                ];
+            }
+            $block = new $cls();
+            $block->fieldId = (int)$topField->id;
+            $block->typeId = (int)$blockType->id;
+            $block->ownerId = (int)$entry->id;
+            $block->siteId = $entry->siteId;
+            $block->sortOrder = count($existingBlocks) + 1;
+            $block->enabled = $enabled;
+        }
+
+        // Initialwerte. Nichts wird still verschluckt: jeder nicht gesetzte Handle
+        // landet mit Begründung in skipped_fields, damit die AI-Seite merkt, dass
+        // ihr Skelett-Mapping nicht passt.
+        $skipped = [];
+        $fieldsIn = $patch['fields'] ?? null;
+        if (is_array($fieldsIn) && !empty($fieldsIn)) {
+            $subFields = [];
+            try {
+                $layout = $blockType->getFieldLayout();
+                if ($layout !== null) {
+                    foreach ($layout->getCustomFields() as $cf) {
+                        $subFields[(string)$cf->handle] = $cf;
+                    }
+                }
+            } catch (\Throwable $e) {
+                $subFields = [];
+            }
+            foreach ($fieldsIn as $subHandle => $value) {
+                $subHandle = (string)$subHandle;
+                if (!isset($subFields[$subHandle])) {
+                    $skipped[] = ['field' => $subHandle, 'reason' => 'sub_field_not_found'];
+                    continue;
+                }
+                if (!is_string($value)) {
+                    $skipped[] = ['field' => $subHandle, 'reason' => 'value_not_string'];
+                    continue;
+                }
+                // Zweiter Parameter bewusst null: der Block existiert noch nicht,
+                // also greift nur die strenge Klassen-Prüfung (PlainText/CKEditor/
+                // Redactor). Alles andere landet nachvollziehbar in skipped_fields.
+                if (!$this->isWritableTextField($subFields[$subHandle], null)) {
+                    $skipped[] = ['field' => $subHandle, 'reason' => 'field_not_text_writable'];
+                    continue;
+                }
+                try {
+                    $block->setFieldValue($subHandle, $value);
+                } catch (\Throwable $e) {
+                    $skipped[] = ['field' => $subHandle, 'reason' => 'set_field_value_failed'];
+                }
+            }
+        }
+
+        try {
+            if (!Craft::$app->getElements()->saveElement($block)) {
+                return ['error' => 'save_failed', 'detail' => $block->getErrors()];
+            }
+        } catch (\Throwable $e) {
+            return ['error' => 'save_failed', 'detail' => $e->getMessage()];
+        }
+
+        $newId = (int)($block->id ?? 0);
+        $position = count($existingBlocks); // faktische Position nach Auto-Append
+        $positionApplied = false;
+
+        $wantPos = $patch['position'] ?? null;
+        if ($wantPos !== null && $isCraft5 && $newId > 0) {
+            $ids = [];
+            foreach ($existingBlocks as $b) {
+                $bid = (int)($b->id ?? 0);
+                if ($bid > 0) {
+                    $ids[] = $bid;
+                }
+            }
+            $wantPos = max(0, min((int)$wantPos, count($ids)));
+            array_splice($ids, $wantPos, 0, [$newId]);
+            try {
+                // WICHTIG: NICHT auf $entry anwenden — dessen Matrix-Wert ist im
+                // laufenden Patch-Loop memoisiert; ein Delta-Save darauf würde die
+                // Blockliste der nachfolgenden Patches vergiften. Frische Kopie laden.
+                // (v0.22.0: identisches Laden wie in reloadEntry() — dorthin ausgelagert.)
+                $fresh = $this->reloadEntry($entry);
+                if ($fresh !== null) {
+                    // Regel 3: reines Umsortieren = NUR sortOrder, kein entries-Key.
+                    $fresh->setFieldValue((string)$topField->handle, ['sortOrder' => $ids]);
+                    if (Craft::$app->getElements()->saveElement($fresh)) {
+                        $position = $wantPos;
+                        $positionApplied = true;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Positionieren ist bewusst nicht fatal — der Block existiert bereits
+                // und hängt hinten. position_applied:false sagt das ehrlich.
+                $positionApplied = false;
+            }
+        }
+
+        return [
+            'ok' => true,
+            'block_id' => $newId,
+            'block_type' => (string)($blockType->handle ?? $wanted),
+            'position' => $position,
+            'position_applied' => $positionApplied,
+            'skipped_fields' => $skipped,
+        ];
+    }
+
+    /**
+     * v0.22.0 — Vorher-Zustand eines Blocks für den Rollback-Log von op:"remove".
+     * Nach dem Soft-Delete ist der Block über die Default-Query nicht mehr
+     * erreichbar; ohne diesen Snapshot wüsste describeChange() nicht, WAS entfernt
+     * wurde. Alles in try/catch, weil ein defekter Block den Patch nicht kippen darf.
+     */
+    private function snapshotBlock(mixed $block, ?int $index): array
+    {
+        $typeHandle = '';
+        try {
+            $t = method_exists($block, 'getType') ? $block->getType() : null;
+            $typeHandle = (string)($t->handle ?? '');
+        } catch (\Throwable $e) {
+            $typeHandle = '';
+        }
+
+        $values = [];
+        try {
+            $values = $this->describeBlockValues($block);
+        } catch (\Throwable $e) {
+            $values = [];
+        }
+
+        return [
+            'block_id' => (int)($block->id ?? 0),
+            'block_type' => $typeHandle,
+            'enabled' => (bool)($block->enabled ?? true),
+            'sort_order' => $index,
+            'values' => $values,
+        ];
+    }
+
+    /**
+     * v0.22.0 — findet einen verschachtelten Block über seine ID, majorversions- und
+     * plugin-unabhängig. Nötig für die Rollbacks von add/remove: dort steht nur die
+     * Block-ID im Log, nicht das Feld, über das er ursprünglich adressiert wurde.
+     *
+     * Craft 5 (verifiziert in NestedElementQueryTrait::applyNestedElementParams()):
+     * wenn WEDER fieldId NOCH ownerId/primaryOwnerId gesetzt sind, wird der ganze
+     * elements_owners-Join übersprungen — eine reine id()-Query findet den
+     * verschachtelten Entry also zuverlässig.
+     *
+     * @param bool $trashed true = ausschließlich soft-deletete Elemente suchen
+     */
+    private function findNestedBlockById(int $blockId, bool $trashed = false, ?int $siteId = null): mixed
+    {
+        if ($blockId <= 0) {
+            return null;
+        }
+        $classes = ['craft\\elements\\Entry', 'craft\\elements\\MatrixBlock', 'benf\\neo\\elements\\Block'];
+        foreach ($classes as $cls) {
+            if (!class_exists($cls)) {
+                continue;
+            }
+            try {
+                $q = $cls::find()->id($blockId)->status(null);
+                if ($siteId !== null && method_exists($q, 'siteId')) {
+                    $q->siteId($siteId);
+                }
+                if ($trashed && method_exists($q, 'trashed')) {
+                    $q->trashed(true);
+                }
+                if (method_exists($q, 'drafts')) {
+                    $q->drafts(null);
+                }
+                if (method_exists($q, 'revisions')) {
+                    $q->revisions(null);
+                }
+                $el = $q->one();
+                if ($el !== null) {
+                    return $el;
+                }
+            } catch (\Throwable $e) {
+                continue;
+            }
+        }
+        return null;
     }
 
     /**
@@ -2465,7 +3397,7 @@ TWIG;
      * Copy-&-Rebuild-Call darf niemals Bild-Zuordnungen oder Verknüpfungen
      * überschreiben, nur Fließtext.
      */
-    private function isWritableTextField(mixed $field, mixed $block): bool
+    private function isWritableTextField(mixed $field, mixed $block = null): bool
     {
         if ($field instanceof AssetsField || $field instanceof MatrixField || $this->isNeoField($field)) {
             return false;
@@ -2473,6 +3405,13 @@ TWIG;
         $cls = get_class($field);
         if ($field instanceof PlainText || $cls === 'craft\\ckeditor\\Field' || $cls === 'craft\\redactor\\Field') {
             return true;
+        }
+        // op:"add" — hier gibt es noch keinen Block, dessen aktueller Wert
+        // befragt werden könnte. Dann bleibt es bewusst bei der strengen
+        // Klassen-Prüfung oben: lieber ein Feld in skipped_fields melden, als
+        // in ein unbekanntes Feld einen String zu schreiben.
+        if ($block === null) {
+            return false;
         }
         try {
             $current = $block->getFieldValue($field->handle);
@@ -3335,6 +4274,52 @@ TWIG;
             return $value->all();
         } catch (\Throwable $e) {
             return [];
+        }
+    }
+
+    /**
+     * v0.22.0 — lädt denselben Entry frisch aus der DB, damit memoisierte Matrix-Feldwerte
+     * umgangen werden.
+     *
+     * WARUM: Craft memoisiert den Wert eines Matrix-/Neo-Feldes auf der Entry-Instanz
+     * (NestedElementManager::getValue() legt die Query einmal an und hängt sie an das
+     * Element). Nach einem strukturellen Eingriff im selben Request — op:"add" erzeugt einen
+     * neuen Nested-Entry, op:"remove" soft-deletet einen — spiegelt dieser memoisierte Wert
+     * den DB-Stand NICHT mehr wider. Ein Folge-Patch auf dasselbe Feld sähe sonst:
+     *  - den neu angelegten Block gar nicht (-> block_not_found bei einem direkt folgenden
+     *    op:"set" auf genau diesen Block),
+     *  - den entfernten Block weiterhin (-> ein op:"set" würde in ein bereits gelöschtes
+     *    Element schreiben),
+     *  - und block_index-Adressierung wäre um eins verschoben.
+     * Genau diese Batch-Form ("Sektion hinzufügen, dann ihre Felder füllen") ist der
+     * Regelfall für den Aufrufer, deshalb ist das kein Randfall.
+     *
+     * Der Rückgabewert wird AUSSCHLIESSLICH als Lesequelle verwendet, nie gespeichert.
+     * Das ist wichtig: ein saveElement() auf einer zweiten Entry-Instanz mit unvollständigem
+     * Matrix-Delta würde deleteOtherNestedElements() auslösen (Regel 3 / echter Datenverlust).
+     * Bei einem Fehlschlag wird bewusst null geliefert; der Aufrufer fällt dann auf die
+     * bestehende Instanz zurück (schlechtestenfalls das alte, bereits vorher vorhandene
+     * Verhalten — nie ein Abbruch).
+     */
+    private function reloadEntry(mixed $entry): mixed
+    {
+        if (!is_object($entry) || empty($entry->id)) {
+            return null;
+        }
+        try {
+            $q = Entry::find()->id($entry->id)->status(null);
+            if (!empty($entry->siteId)) {
+                $q->siteId($entry->siteId);
+            }
+            if (method_exists($q, 'drafts')) {
+                $q->drafts(null);
+            }
+            if (method_exists($q, 'revisions')) {
+                $q->revisions(null);
+            }
+            return $q->one();
+        } catch (\Throwable $e) {
+            return null;
         }
     }
 
@@ -4671,6 +5656,8 @@ TWIG;
                 'entry-section' => $this->rollbackEntrySection($log['targetKey'], $before),
                 'entry-section-enabled' => $this->rollbackEntrySectionEnabled($log['targetKey'], $before),
                 'entry-section-order' => $this->rollbackEntrySectionOrder($log['targetKey'], $before),
+                'entry-section-added' => $this->rollbackEntrySectionAdded($log['targetKey'], $before),
+                'entry-section-removed' => $this->rollbackEntrySectionRemoved($log['targetKey'], $before),
                 'restore_point' => $this->restoreSnapshot(json_decode($log['afterJson'], true) ?: []),
                 'section_template' => $this->rollbackSectionTemplate($log['targetKey'], $before),
                 default => ['ok' => false, 'error' => 'unknown_target_type'],
@@ -4712,7 +5699,9 @@ TWIG;
             'entries' => [],
         ];
 
-        $section = $this->sectionsService()->getSectionByHandle($settings->blogSectionHandle);
+        $section = $this->sectionsService()->getSectionByHandle(
+            (string)($this->resolvedBlogSectionHandle() ?? $settings->blogSectionHandle)
+        );
         if ($section) {
             $entries = Entry::find()->sectionId($section->id)->status(null)->limit(200)->all();
             foreach ($entries as $entry) {
@@ -4721,8 +5710,8 @@ TWIG;
                     'title' => $entry->title,
                     'slug' => $entry->slug,
                     'enabled' => $entry->enabled,
-                    'bodyFieldHandle' => $settings->blogBodyFieldHandle,
-                    'bodyValue' => $this->safeFieldString($entry, $settings->blogBodyFieldHandle),
+                    'bodyFieldHandle' => (string)($this->resolvedBodyFieldHandle() ?? $settings->blogBodyFieldHandle),
+                    'bodyValue' => $this->safeFieldString($entry, (string)($this->resolvedBodyFieldHandle() ?? $settings->blogBodyFieldHandle)),
                 ];
             }
         }
@@ -4746,6 +5735,8 @@ TWIG;
         'entry-section' => 'Block-Feld',
         'entry-section-enabled' => 'Sektion ein-/ausgeblendet',
         'entry-section-order' => 'Sektions-Reihenfolge',
+        'entry-section-added' => 'Sektion hinzugefügt',
+        'entry-section-removed' => 'Sektion entfernt',
         'restore_point' => 'Sicherungspunkt',
         'section_template' => 'Section-Template',
     ];
@@ -4782,6 +5773,20 @@ TWIG;
                 count($snapshot['entries'] ?? []),
                 $log['targetKey']
             );
+        }
+        // v0.22.0: add/remove sind strukturelle Eingriffe — der generische Satz
+        // ("wird entfernt"/"wird setzt zurück") wäre für den Kunden hier irreführend.
+        if ($log['targetType'] === 'entry-section-added') {
+            $after = json_decode((string)$log['afterJson'], true) ?: [];
+            $bt = (string)($after['block_type'] ?? '');
+            return 'Die neu hinzugefügte Sektion' . ($bt !== '' ? ' "' . $bt . '"' : '')
+                . ' (' . $log['targetKey'] . ') wird wieder entfernt.';
+        }
+        if ($log['targetType'] === 'entry-section-removed') {
+            $before = json_decode((string)$log['beforeJson'], true) ?: [];
+            $bt = (string)($before['block_type'] ?? '');
+            return 'Die entfernte Sektion' . ($bt !== '' ? ' "' . $bt . '"' : '')
+                . ' (' . $log['targetKey'] . ') wird wiederhergestellt.';
         }
         $verb = $log['beforeJson'] === null ? 'entfernt' : 'setzt zurück';
         return $label . ' für "' . $log['targetKey'] . '" wird ' . $verb . '.';
@@ -5072,6 +6077,90 @@ TWIG;
         }
         if (!Craft::$app->getElements()->saveElement($entry)) {
             return ['ok' => false, 'error' => 'save_failed', 'details' => $entry->getErrors()];
+        }
+        return ['ok' => true, 'action' => 'restored'];
+    }
+
+    /**
+     * v0.22.0 — Rollback eines op:"add". Der Rollback einer Erzeugung ist die
+     * Entfernung — und zwar wieder als Soft-Delete, damit auch dieser Schritt
+     * umkehrbar bleibt (der Auftraggeber-Grundsatz: "es soll immer ein Rollback
+     * möglich sein"). targetKey-Format: "<entryId>:<fieldHandle>:<blockId>".
+     */
+    private function rollbackEntrySectionAdded(string $targetKey, ?array $before): array
+    {
+        $parts = explode(':', $targetKey);
+        if (count($parts) < 3) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+        $blockId = (int)array_pop($parts);
+        $entryId = (int)$parts[0];
+        if ($blockId <= 0) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+
+        $siteId = null;
+        $entry = Entry::find()->id($entryId)->status(null)->one();
+        if ($entry !== null) {
+            $siteId = $entry->siteId;
+        }
+
+        $block = $this->findNestedBlockById($blockId, false, $siteId);
+        if ($block === null) {
+            // Schon weg = Zielzustand erreicht. Kein Fehler: ein Rollback, der nichts
+            // mehr zu tun hat, ist erfolgreich, nicht kaputt.
+            return ['ok' => true, 'action' => 'already_absent'];
+        }
+        try {
+            if (!Craft::$app->getElements()->deleteElement($block, false)) {
+                return ['ok' => false, 'error' => 'delete_failed'];
+            }
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'delete_failed', 'message' => $e->getMessage()];
+        }
+        return ['ok' => true, 'action' => 'removed'];
+    }
+
+    /**
+     * v0.22.0 — Rollback eines op:"remove". Weil remove ein Soft-Delete war, liegt
+     * der Block inklusive aller Feldwerte und seines elements_owners-Eintrags noch
+     * vollständig in der DB — restoreElement() genügt, es muss nichts aus dem
+     * Snapshot rekonstruiert werden. Der Snapshot in $before dient der Anzeige
+     * (describeChange) und als Beleg, was entfernt wurde.
+     */
+    private function rollbackEntrySectionRemoved(string $targetKey, ?array $before): array
+    {
+        $parts = explode(':', $targetKey);
+        if (count($parts) < 3) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+        $blockId = (int)array_pop($parts);
+        $entryId = (int)$parts[0];
+        if ($blockId <= 0) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+
+        $siteId = null;
+        $entry = Entry::find()->id($entryId)->status(null)->one();
+        if ($entry !== null) {
+            $siteId = $entry->siteId;
+        }
+
+        // Zuerst im Papierkorb suchen; wenn der Block dort nicht liegt, prüfen ob er
+        // ohnehin schon wieder aktiv ist (dann ist der Zielzustand bereits erreicht).
+        $block = $this->findNestedBlockById($blockId, true, $siteId);
+        if ($block === null) {
+            if ($this->findNestedBlockById($blockId, false, $siteId) !== null) {
+                return ['ok' => true, 'action' => 'already_present'];
+            }
+            return ['ok' => false, 'error' => 'block_no_longer_exists'];
+        }
+        try {
+            if (!Craft::$app->getElements()->restoreElement($block)) {
+                return ['ok' => false, 'error' => 'restore_failed'];
+            }
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'restore_failed', 'message' => $e->getMessage()];
         }
         return ['ok' => true, 'action' => 'restored'];
     }

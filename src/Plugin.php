@@ -124,6 +124,12 @@ class Plugin extends BasePlugin
                 // v0.15.0 — Site-weiter Section-Reader (Matrix/Neo statt nur deonBody)
                 $event->rules['deon-ai/site-inventory'] = 'deon-ai-connect/api/site-inventory';
                 $event->rules['deon-ai/entry-sections/<id:\d+>'] = 'deon-ai-connect/api/entry-sections';
+                // v0.22.0 — Sektions-Katalog: welche Block-Typen (Skelette) gibt es
+                // überhaupt, und welche Sub-Felder sind textlich befüllbar? Grundlage
+                // für op:"add" — Deon AI wählt daraus das passende Skelett.
+                // Reihenfolge wie bei /rollback: feste Pfade VOR der <id>-Variante.
+                $event->rules['deon-ai/section-catalog'] = 'deon-ai-connect/api/section-catalog';
+                $event->rules['deon-ai/section-catalog/<id:\d+>'] = 'deon-ai-connect/api/section-catalog';
 
                 // Full-Page-Landingpages (/deon-ai/publish-lp): eine Route pro
                 // aktivem Slug. Fail-soft: Tabelle existiert vor der Migration
