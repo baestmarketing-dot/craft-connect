@@ -1,5 +1,113 @@
 # Changelog
 
+## 0.25.0 - 2026-07-28
+
+> Direkte Politur-Anfrage im Anschluss an 0.24.0, noch vor dessen Installation beim Kunden:
+> die FAQ-Übersicht im Deon-AI-Dashboard hätte für Craft-Sites "FAQ-Einbau (Entry #123)" statt
+> eines echten Seitentitels gezeigt (WordPress liefert den Titel bereits in der
+> Rollback-Response, Craft bisher nicht). Dieses ZIP ist **kumulativ** — es enthält 0.24.0 UND
+> 0.25.0 gegenüber `7740579`, ersetzt das vorherige `craft-connect-v0.24.0-handoff.zip`
+> vollständig. Falls 0.24.0 bereits separat angewendet wurde: siehe README, Abschnitt "Falls
+> 0.24.0 schon gemerged ist" für den kleinen Delta-Patch.
+
+### Added
+- **`GET /deon-ai/rollback/list` liefert je Eintrag zusätzlich `title` und `url`.** Für
+  `targetType:"entry"`-Zeilen (u. a. FAQ-Injections, aber auch `/entry`, `/page`,
+  `/entry-sections`) war `action` bisher nur die numerische Entry-ID — inhaltlich blind für
+  jede Übersicht. Ein einziger Batch-Query (`Entry::find()->id($allIdsImFenster)`) löst Titel
+  + URL für alle im aktuellen `limit`-Fenster vorkommenden Entry-IDs auf einmal auf, kein
+  N+1-Query pro Zeile. Seither gelöschte Entries liefern `title:null`/`url:null` (fail-soft,
+  Konsument fällt auf die alte Anzeige zurück).
+
+## 0.24.0 - 2026-07-28
+
+> Ausgelöst durch eine Nutzerfrage, ob die AEO-FAQs (KI-Sichtbarkeit-Tab im Deon-AI-Dashboard)
+> für Craft CMS schon funktionieren. Root-Cause-Analyse ergab drei getrennte Lücken — zwei im
+> Worker (bereits per Sofort-Fix in `deon-mvp` behoben, kein Plugin-Release nötig), eine hier:
+> `/deon-ai/faq` rief `logChange()` nie auf, wodurch jede FAQ-Injection für die Rollback-UI
+> unsichtbar blieb. `backupContent()` sichert zwar den Vorher-Stand, aber in einer separaten
+> Tabelle (`deonai_content_backups`), die `/rollback/list` nicht liest.
+
+### Added
+- **`/deon-ai/faq` protokolliert jetzt über `logChange()`.** Vorher-Zustand (`title`, `slug`,
+  `enabled`, `bodyFieldHandle`, `bodyValue`) wird vor dem Schreiben erfasst, exakt im Schema,
+  das die bestehende `rollbackEntry()` bereits versteht — kein neuer Rollback-Pfad nötig, der
+  generische `targetType:"entry"`-Rollback greift direkt. Response enthält jetzt zusätzlich
+  `rollback_id` (Format `rb_<id>`, identisch zum Muster in `/deon-ai/seo`).
+- **`GET /deon-ai/rollback/list` liefert je Eintrag zusätzlich `note`.** Ohne dieses Feld kann
+  der Worker FAQ-Einträge (`targetType:"entry"`, `action` ist nur die numerische Entry-ID) von
+  jeder anderen Entry-Mutation nicht unterscheiden — analog zum WordPress-Pfad, der dafür
+  `action`/`type` im Response nutzt.
+- Neuer Capability-Name in `GET /deon-ai/ping`: `faq_rollback`.
+
+### Bekannte Folge-Lücke (nicht Teil dieses Releases)
+`/deon-ai/faq` schreibt weiterhin in das flache Body-Feld (`<section data-deon-faq>`-Marker),
+nicht in die Matrix-basierten `faqSection`-Blöcke aus v0.23.0. Rollback funktioniert jetzt für
+den bestehenden Schreibpfad — eine Umstellung auf den nested-Block-Pfad ist ein separates,
+größeres Thema (der Worker müsste zwischen beiden Zielformaten wählen) und wurde hier bewusst
+nicht mit hineingezogen.
+
+## 0.23.0 - 2026-07-28
+
+> v0.22.0 hat gezeigt, dass der Schreibmechanismus selbst (op:"set"/"add"/"remove"/"enable"/
+> "disable" + reorder) bereits robust und fehlerfrei arbeitet — live gegen die Pilotseite
+> (wohlfuehlformel.de) verifiziert über mehrere vollständige Test-Sequenzen. Was fehlte, war
+> nicht Robustheit, sondern **Reichweite**: zwei Feldarten, die auf praktisch jedem Blocktyp
+> der Pilotseite vorkommen, ließen sich bis hierher nicht beschreiben. v0.23.0 schließt beide
+> Lücken, ohne an der bestehenden API etwas zu ändern — jeder Aufruf, der unter v0.22.0
+> funktioniert hat, funktioniert identisch weiter.
+
+### Added
+- **Verschachteltes Schreiben (Matrix-in-Matrix) über `nested: {...}` in `/deon-ai/entry-sections`.**
+  Bisher griff `field_handle` in jedem Patch ausschließlich gegen das Field-Layout des
+  **Entries** — Inhalte, die auf dem Field-Layout eines **Blocks** liegen (FAQ-Items, Review-
+  Items, Preis-Tarif-Features, Feature-Listen — auf der Pilotseite in praktisch jedem
+  Blocktyp vorhanden: `heroFeatures`, `advantages`, `stages`, `reviews`, `priceFeatures`,
+  `faq`, u.v.m.), waren dadurch nur *lesbar* (der Section-Reader löst sie schon seit v0.20.0
+  rekursiv auf), aber nicht *schreibbar* — jeder Versuch scheiterte an
+  `field_handle_not_matrix_or_neo`. Jeder Patch (`op: "set"|"add"|"remove"|"enable"|"disable"`)
+  akzeptiert jetzt zusätzlich ein optionales `nested: {"field_handle":"faq","block_id":123}`
+  (oder `block_index`), das einen Block INNERHALB des über die normale Top-Level-Adressierung
+  aufgelösten äußeren Blocks anspricht. Beispiel — ein einzelnes FAQ-Item ändern:
+  `{"field_handle":"websiteContent","block_id":39337,"op":"set","nested":{"field_handle":"faq","block_id":39338},"field":"answer","value":"…"}`.
+  Ein neues FAQ-Item anlegen: `{"field_handle":"websiteContent","block_id":39337,"op":"add","nested":{"field_handle":"faq","block_type":"faqItem","fields":{"question":"…","answer":"…"}}}`.
+  Vollständig rollback-fähig — siehe unten.
+- **Link-/Button-Felder editierbar über `field: "handle:url"` / `"handle:label"`.**
+  `craft\fields\Link` (auf der Pilotseite JEDER "…Button"-CTA-Handle: `heroButton`,
+  `advantagesButton`, `faqButton`, `bannerButton`, u.v.m.) wurde von `isWritableTextField()`
+  bewusst abgelehnt — zu Recht, denn der native Wert ist ein strukturiertes Array
+  (`value`/`label`/`type`/`target`), kein einfacher String. Statt diese Ablehnung
+  aufzuweichen (echtes Korruptionsrisiko für leere Link-Felder — siehe "Fixed"), gibt es
+  jetzt eine explizite Sub-Adressierung: `{"field_handle":"heroSection","block_id":123,"op":"set","field":"heroButton:url","value":"https://…"}`
+  bzw. `"heroButton:label"`. Funktioniert identisch bei `op:"add"` über
+  `fields:{"heroButton:url":"…","heroButton:label":"…"}` — ein neuer Block kann seinen
+  CTA-Button also gleich beim Anlegen mitbekommen. `label` wird abgelehnt
+  (`link_label_disabled`), wenn das Feld kein Label-Eingabefeld hat, und
+  (`link_url_missing`), wenn eine URL fehlt, während ein Label gesetzt werden soll — ein
+  Button ohne Ziel-URL wird nie gespeichert.
+- **`GET /deon-ai/section-catalog` beschreibt jetzt beide neuen Fähigkeiten.** Link-Felder
+  liefern `link_field:true`, `label_enabled`, und `sub_targets` (die beiden adressierbaren
+  Sub-Felder mit ihrem jeweiligen `role_hint`/`writable_text`). Matrix-Felder liefern bis zu
+  zwei Ebenen tief `nested_block_types` (Handle, Name, vollständig beschriebene Sub-Felder
+  je verschachteltem Blocktyp) plus `nested_writable` als schnellen Hinweis, ob sich darin
+  überhaupt etwas beschreiben lässt.
+- Neue Capability-Namen in `GET /deon-ai/ping`: `nested_section_write`, `link_sub_fields`.
+
+### Fixed
+- **`fieldRoleHint()` — Reihenfolge-Bug, live gegen die Pilotseite bestätigt.** Da
+  `"subtitle"` als Teilstring `"title"` enthält, wurde JEDES `*Subtitle`-Feld (`faqSubtitle`,
+  `heroSubtitle`, `bannerSubtitle`, …) fälschlich als `role_hint:"headline"` statt
+  `"subline"` klassifiziert, weil die Zuordnungs-Map `headline` vor `subline` prüfte. Die
+  Map ist jetzt so sortiert, dass keine Rolle als Teilstring in einer anderen steckt
+  (`subline`/`cta_label` vor `headline`/`body`).
+- **Latentes Korruptionsrisiko in `isWritableTextField()` für leere native Craft-Felder.**
+  Die alte Heuristik (`is_string($current) || $current === null`) hätte bei einem frisch
+  angelegten, noch leeren Link-, Number-, Date-, Dropdown- oder Table-Feld `true`
+  zurückgegeben (aktueller Wert = `null`) und damit einen rohen String in ein Feld
+  geschrieben, das intern ein strukturiertes Array/Objekt erwartet. Jetzt werden Link-Felder
+  und eine feste Liste bekannter nicht-textueller nativer Feldklassen VOR dieser Heuristik
+  ausgeschlossen — unabhängig vom aktuellen Wert des Feldes.
+
 ## 0.22.0 - 2026-07-26
 
 > Bis v0.21.1 konnte Deon AI eine Seite **lesen** und bestehende Sektionen **umschreiben,

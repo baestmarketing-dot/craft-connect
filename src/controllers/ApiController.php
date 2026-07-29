@@ -352,6 +352,21 @@ class ApiController extends Controller
                 // legt einen solchen Block an, op:"remove" nimmt ihn per
                 // Soft-Delete strukturell raus (rollback-bar).
                 'section_catalog', 'entry_section_add', 'entry_section_remove',
+                // v0.23.0 — schließt die beiden verbliebenen Lücken für "komplette
+                // Leistungsseiten bauen": nested_section_write erlaubt patches[] mit
+                // "nested": {field_handle, block_id/block_index, ...} für Matrix-in-
+                // Matrix-Inhalte (FAQ-Items, Review-Items, Preis-Features — siehe
+                // /section-catalog "nested_block_types"); link_sub_fields erlaubt
+                // field:"handle:url"/"handle:label" für Link-/Button-Felder (auf
+                // praktisch jedem Blocktyp vorhanden, vorher immer
+                // field_not_text_writable). Beide additiv, keine bestehenden Aufrufe
+                // betroffen.
+                'nested_section_write', 'link_sub_fields',
+                // v0.24.0 — /deon-ai/faq ruft jetzt logChange() auf (Rollback-Trail für FAQ-
+                // Injections) und /rollback/list liefert dafür zusätzlich `note` je Eintrag,
+                // damit der Worker FAQ-Änderungen von anderen Entry-Mutationen unterscheiden
+                // kann. Beide additiv (neues Response-Feld, kein bestehendes verändert).
+                'faq_rollback',
             ],
             // v0.21.1 — gegen die AUFGELOESTEN Handles pruefen, nicht gegen die
             // rohen Settings. Ein zurueckgesetztes Setting darf hier nicht mehr
@@ -904,6 +919,20 @@ class ApiController extends Controller
 
         $this->backupContent('entry:' . $entry->id . ':' . $bodyFieldHandle, $currentBody);
 
+        // v0.24.0 — Rollback-Trail: bisher rief dieser Endpoint logChange() nie auf, wodurch
+        // /rollback/list FAQ-Injections nie sah (backupContent() landet in deonai_content_backups,
+        // einer separaten Tabelle, die die Rollback-UI nicht liest — nur deonai_change_log tut das).
+        // beforeState folgt exakt dem Schema, das die bestehende rollbackEntry() erwartet
+        // (title/slug/enabled/bodyFieldHandle/bodyValue), damit der generische Entry-Rollback-Pfad
+        // ohne weitere Änderung greift.
+        $beforeState = [
+            'title' => $entry->title,
+            'slug' => $entry->slug,
+            'enabled' => $entry->enabled,
+            'bodyFieldHandle' => $bodyFieldHandle,
+            'bodyValue' => $currentBody,
+        ];
+
         $faqBlockPattern = '~<section\b[^>]*\bdata-deon-faq\b[^>]*>.*?</section>~is';
         $replacedExisting = (bool)preg_match($faqBlockPattern, $currentBody);
         // preg_replace_callback statt preg_replace: $faqHtml als Replacement-STRING
@@ -928,11 +957,20 @@ class ApiController extends Controller
             return $this->asJson(['ok' => false, 'error' => 'save_failed', 'details' => $entry->getErrors()])->setStatusCode(500);
         }
 
+        $changeId = $this->logChange('entry', (string)$entry->id, $beforeState, [
+            'title' => $entry->title,
+            'slug' => $entry->slug,
+            'enabled' => $entry->enabled,
+            'bodyFieldHandle' => $bodyFieldHandle,
+            'bodyValue' => $this->safeFieldString($entry, $bodyFieldHandle),
+        ], 'faq: ' . ($replacedExisting ? 'ersetzt' : 'eingefügt'));
+
         return $this->asJson([
             'ok' => true,
             'entry_id' => $entry->id,
             'url' => $entry->getUrl(),
             'replaced_existing' => $replacedExisting,
+            'rollback_id' => 'rb_' . $changeId,
         ]);
     }
 
@@ -2460,7 +2498,13 @@ TWIG;
      * op:"set"/op:"add" ueberhaupt beschreiben darf. writable_text spiegelt exakt
      * isWritableTextField(), damit der Worker nicht raten muss.
      */
-    private function describeBlockTypeFields(mixed $blockType): array
+    /**
+     * v0.23.0 — $depth begrenzt die Matrix-in-Matrix-Rekursion (nested_block_types) auf
+     * zwei Ebenen. Tiefer verschachtelte Strukturen sind auf dieser Plattform bislang
+     * nicht beobachtet worden; ein harter Deckel verhindert eine Endlosschleife, falls
+     * ein Block-Typ sich (direkt oder über Umwege) selbst referenziert.
+     */
+    private function describeBlockTypeFields(mixed $blockType, int $depth = 0): array
     {
         try {
             $layout = $blockType->getFieldLayout();
@@ -2483,13 +2527,15 @@ TWIG;
             }
             $cls = get_class($f);
             $isAsset = $f instanceof AssetsField;
-            $isBlockish = ($f instanceof MatrixField) || $this->isNeoField($f);
-            $isText = !$isAsset && !$isBlockish && (
+            $isMatrix = $f instanceof MatrixField;
+            $isBlockish = $isMatrix || $this->isNeoField($f);
+            $isLink = $this->isLinkField($f);
+            $isText = !$isAsset && !$isBlockish && !$isLink && (
                 $f instanceof PlainText
                 || $cls === 'craft\\ckeditor\\Field'
                 || $cls === 'craft\\redactor\\Field'
             );
-            $out[] = [
+            $entry = [
                 'handle' => (string)$f->handle,
                 'name' => (string)($f->name ?? $f->handle),
                 'class' => $cls,
@@ -2497,9 +2543,58 @@ TWIG;
                 // writable_text = sicher per patches[] beschreibbar. Bei allem anderen
                 // entscheidet isWritableTextField() erst am echten Block (der aktuelle
                 // Wert muss string|null sein) — deshalb hier "maybe" statt false.
-                'writable_text' => $isText ? true : ($isAsset || $isBlockish ? false : null),
+                'writable_text' => $isText ? true : (($isAsset || $isBlockish || $isLink) ? false : null),
                 'role_hint' => $this->fieldRoleHint((string)$f->handle),
             ];
+
+            // v0.23.0 (a) — Link-Felder (craft\fields\Link) tragen URL UND Label in EINEM
+            // Feld; ueber den generischen Textpfad war bisher nur die URL erreichbar
+            // (Symptom an der Pilotseite: eine Button-Pille ganz ohne Beschriftung).
+            // Jetzt explizit ueber "<handle>:url" bzw. "<handle>:label" adressierbar.
+            if ($isLink) {
+                $labelEnabled = (bool)($f->showLabelField ?? false);
+                $entry['link_field'] = true;
+                $entry['label_enabled'] = $labelEnabled;
+                $entry['role_hint'] = 'cta_url';
+                $entry['sub_targets'] = [
+                    ['field' => $f->handle . ':url', 'role_hint' => 'cta_url', 'writable_text' => true],
+                    ['field' => $f->handle . ':label', 'role_hint' => 'cta_label', 'writable_text' => $labelEnabled],
+                ];
+            }
+
+            // v0.23.0 (b) — verschachtelte Matrix-Felder (Matrix-in-Matrix) rekursiv
+            // beschreiben. Tiefe hart auf 2 begrenzt (siehe Docblock oben). Neo bewusst
+            // ausgeschlossen: eine verschachtelte Neo-Struktur wird hier nicht ausgelesen,
+            // um die bestehende can_add=false-Konvention fuer Neo nicht zu verwaessern.
+            if ($isMatrix && $depth < 2) {
+                $nested = [];
+                foreach ($this->matrixBlockTypes($f) as $nbt) {
+                    $nestedFields = $this->describeBlockTypeFields($nbt, $depth + 1);
+                    $nested[] = [
+                        'handle' => (string)($nbt->handle ?? ''),
+                        'name' => (string)($nbt->name ?? ($nbt->handle ?? '')),
+                        'fields' => $nestedFields,
+                    ];
+                }
+                if (!empty($nested)) {
+                    $entry['nested_block_types'] = $nested;
+                    $writable = false;
+                    foreach ($nested as $n) {
+                        foreach ($n['fields'] as $nf) {
+                            if (($nf['writable_text'] ?? false) === true || !empty($nf['link_field'])) {
+                                $writable = true;
+                                break 2;
+                            }
+                        }
+                    }
+                    // v0.23.0 — sagt dem Worker OHNE eigenes Nachrechnen, ob sich in diesem
+                    // verschachtelten Feld ueberhaupt etwas per "nested":{...} beschreiben
+                    // laesst (mind. ein Text- oder Link-Feld in irgendeinem Kind-Block-Typ).
+                    $entry['nested_writable'] = $writable;
+                }
+            }
+
+            $out[] = $entry;
         }
         return $out;
     }
@@ -2512,11 +2607,21 @@ TWIG;
     private function fieldRoleHint(string $handle): ?string
     {
         $h = mb_strtolower($handle);
+        // v0.23.0 — REIHENFOLGE IST TEIL DER LOGIK, nicht kosmetisch: die erste Rolle,
+        // deren Nadel im Handle vorkommt, gewinnt.
+        //  * 'subline' MUSS vor 'headline' stehen: "title" ist eine Headline-Nadel und
+        //    verschluckte sonst jedes "*Subtitle" — "subtitle" ENTHÄLT "title" als
+        //    Substring. Live gegen die Pilotseite verifiziert: faqSubtitle,
+        //    heroSubtitle, bannerSubtitle etc. wurden dadurch als Headline statt als
+        //    Unterzeile gemeldet.
+        //  * 'cta_label' MUSS vor 'body' stehen: "text" ist eine Body-Nadel und
+        //    verschluckte sonst "buttonText"/"linkText".
+        //  * 'media' bleibt bewusst am Ende (unveraendertes Verhalten).
         $map = [
-            'headline' => ['headline', 'heading', 'title', 'ueberschrift', 'uberschrift', 'h1', 'h2'],
             'subline' => ['subline', 'subheadline', 'subtitle', 'untertitel', 'kicker', 'eyebrow'],
-            'body' => ['text', 'body', 'content', 'description', 'beschreibung', 'copy', 'inhalt'],
             'cta_label' => ['buttontext', 'buttonlabel', 'ctatext', 'ctalabel', 'linktext'],
+            'headline' => ['headline', 'heading', 'title', 'ueberschrift', 'uberschrift', 'h1', 'h2'],
+            'body' => ['text', 'body', 'content', 'description', 'beschreibung', 'copy', 'inhalt'],
             'cta_url' => ['buttonurl', 'buttonlink', 'ctaurl', 'ctalink', 'url', 'link'],
             'media' => ['image', 'bild', 'media', 'asset', 'video', 'icon'],
         ];
@@ -2697,6 +2802,10 @@ TWIG;
         // schon strukturell eingegriffen wurde (add/remove). Siehe Kommentar an der
         // Block-Quelle weiter unten.
         $structuralDirty = [];
+        // v0.23.0 — dasselbe Prinzip pro (äußerer Block, inneres Feld), Key
+        // "<outerBlockId>:<nestedFieldHandle>". Siehe Kommentar bei der verschachtelten
+        // Auflösung weiter unten.
+        $nestedStructuralDirty = [];
         foreach ($patches as $i => $patch) {
             if (!is_array($patch)) {
                 $errors[] = ['index' => $i, 'error' => 'invalid_patch'];
@@ -2714,6 +2823,14 @@ TWIG;
             $value = $patch['value'] ?? null;
             $blockId = isset($patch['block_id']) ? (int)$patch['block_id'] : 0;
             $blockIndex = isset($patch['block_index']) ? (int)$patch['block_index'] : null;
+            // v0.23.0 — "nested" adressiert einen Block INNERHALB des über field_handle/
+            // block_id/block_index aufgelösten äußeren Blocks (Matrix-in-Matrix, z. B. ein
+            // einzelnes FAQ-Item innerhalb einer faqSection). Die äußere Adressierung bleibt
+            // unverändert die bestehenden Top-Level-Keys — "nested" kommt als zusätzlicher,
+            // rein additiver Schlüssel dazu, damit jeder bestehende (Nicht-nested-)Aufruf
+            // byteidentisch weiterläuft.
+            $nestedReq = is_array($patch['nested'] ?? null) ? $patch['nested'] : null;
+            $isNested = $nestedReq !== null;
 
             // v0.22.0 — "add"/"remove" schließen genau die Lücke, die der Auftraggeber benannt
             // hat ("es wurden keine Sektionen entfernt oder neu hinzugefügt"): op:"disable"
@@ -2738,7 +2855,15 @@ TWIG;
                     continue;
                 }
             } elseif ($op === 'add') {
-                if ($fieldHandle === '' || (string)($patch['block_type'] ?? '') === '') {
+                if ($isNested) {
+                    // Für einen verschachtelten "add" ist die äußere Adressierung (block_id/
+                    // block_index) PFLICHT — ohne sie gäbe es keinen Block, in den hinein
+                    // angelegt werden könnte.
+                    if ($fieldHandle === '' || ($blockId <= 0 && $blockIndex === null) || (string)($nestedReq['field_handle'] ?? '') === '' || (string)($nestedReq['block_type'] ?? '') === '') {
+                        $errors[] = ['index' => $i, 'error' => 'field_handle, block_id/block_index (äußerer Block), nested.field_handle und nested.block_type erforderlich'];
+                        continue;
+                    }
+                } elseif ($fieldHandle === '' || (string)($patch['block_type'] ?? '') === '') {
                     $errors[] = ['index' => $i, 'error' => 'field_handle und block_type erforderlich'];
                     continue;
                 }
@@ -2752,6 +2877,17 @@ TWIG;
             } elseif ($fieldHandle === '') {
                 $errors[] = ['index' => $i, 'error' => 'field_handle erforderlich'];
                 continue;
+            }
+            // v0.23.0 — zusätzliche Pflichtangabe für JEDE verschachtelte Operation außer
+            // "add" (die ihre eigene Prüfung oben schon hat): das innere Zielfeld plus
+            // mindestens eine Adressierung des inneren Blocks.
+            if ($isNested && $op !== 'add') {
+                $nestedTargetOk = (string)($nestedReq['field_handle'] ?? '') !== ''
+                    && ((int)($nestedReq['block_id'] ?? 0) > 0 || isset($nestedReq['block_index']));
+                if (!$nestedTargetOk) {
+                    $errors[] = ['index' => $i, 'error' => 'nested.field_handle und nested.block_id (oder nested.block_index) erforderlich'];
+                    continue;
+                }
             }
             $topField = $topFields[$fieldHandle] ?? null;
             // Null-Guard zuerst: isNeoField() ruft intern get_class($field) auf, was in PHP 8
@@ -2789,7 +2925,7 @@ TWIG;
             // Muss VOR der Ziel-Auflösung stehen: ein neuer Block hat naturgemäß noch
             // kein Ziel, braucht aber $blocks (Craft 4: sortOrder = count+1, Craft 5:
             // optionales Positionieren im Anschluss).
-            if ($op === 'add') {
+            if ($op === 'add' && !$isNested) {
                 $res = $this->createMatrixBlockElement($entry, $topField, $blocks, $patch);
                 if (!empty($res['error'])) {
                     $err = ['index' => $i, 'error' => $res['error'], 'field_handle' => $fieldHandle];
@@ -2823,6 +2959,9 @@ TWIG;
                 continue;
             }
 
+            // ── äußerer Block ────────────────────────────────────────────────────
+            // Für jede verschachtelte Operation (inkl. nested "add") UND jede normale
+            // remove/disable/enable/set-Operation wird zuerst der äußere Block aufgelöst.
             $target = null;
             if ($blockId > 0) {
                 foreach ($blocks as $b) {
@@ -2840,6 +2979,144 @@ TWIG;
                 continue;
             }
 
+            // ── verschachtelte Auflösung ─────────────────────────────────────────
+            // v0.23.0 — löst, wenn "nested" gesetzt ist, das INNERE Matrix-/Neo-Feld auf
+            // dem eigenen Field-Layout des äußeren Blocks auf (NICHT auf $entry — genau
+            // das war die Lücke: field_handle griff bisher ausschließlich gegen das
+            // Layout des Entries, nie gegen das eines Blocks). $nestedStructuralDirty
+            // spiegelt $structuralDirty 1:1, nur pro (äußerer Block, inneres Feld) statt
+            // pro Entry-Feld — derselbe Grund: nach add/remove auf diesem inneren Feld
+            // ist der memoisierte Wert des äußeren Blocks veraltet.
+            $innerField = null;
+            $innerBlocks = [];
+            $nestedFieldHandle = '';
+            $nestedBlockId = 0;
+            $nestedBlockIndex = null;
+            $dirtyKey = '';
+            if ($isNested) {
+                $nestedFieldHandle = (string)($nestedReq['field_handle'] ?? '');
+                $nestedBlockId = isset($nestedReq['block_id']) ? (int)$nestedReq['block_id'] : 0;
+                $nestedBlockIndex = isset($nestedReq['block_index']) ? (int)$nestedReq['block_index'] : null;
+
+                $outerLayout = null;
+                try {
+                    $outerLayout = $target->getFieldLayout();
+                } catch (\Throwable $e) {
+                    $outerLayout = null;
+                }
+                if ($outerLayout !== null) {
+                    foreach ($outerLayout->getCustomFields() as $of) {
+                        if ($of->handle === $nestedFieldHandle) {
+                            $innerField = $of;
+                            break;
+                        }
+                    }
+                }
+                if ($innerField === null || (!$innerField instanceof MatrixField && !$this->isNeoField($innerField))) {
+                    $errors[] = ['index' => $i, 'error' => 'nested_field_handle_not_matrix_or_neo', 'field_handle' => $nestedFieldHandle];
+                    continue;
+                }
+
+                $dirtyKey = (int)($target->id ?? 0) . ':' . $nestedFieldHandle;
+                $innerSource = $target;
+                if (!empty($nestedStructuralDirty[$dirtyKey])) {
+                    // Kein reloadEntry(): der äußere Block ist unter Craft 4 kein
+                    // craft\elements\Entry. findNestedBlockById() ist versions-/
+                    // plugin-unabhängig und rein lesend — $target selbst bleibt unangetastet.
+                    $freshOuter = $this->findNestedBlockById((int)($target->id ?? 0), false, $entry->siteId ?? null);
+                    if ($freshOuter !== null) {
+                        $innerSource = $freshOuter;
+                    }
+                }
+                try {
+                    $innerBlocks = $this->blockQueryAll($innerSource->getFieldValue($nestedFieldHandle));
+                } catch (\Throwable $e) {
+                    $errors[] = ['index' => $i, 'error' => 'nested_block_query_failed', 'field_handle' => $nestedFieldHandle];
+                    continue;
+                }
+            }
+
+            // ── op:"add" (verschachtelt) ─────────────────────────────────────────
+            if ($op === 'add' && $isNested) {
+                $res = $this->createMatrixBlockElement($target, $innerField, $innerBlocks, $nestedReq);
+                if (!empty($res['error'])) {
+                    $err = ['index' => $i, 'error' => $res['error'], 'field_handle' => $nestedFieldHandle];
+                    if (isset($res['detail'])) {
+                        $err['detail'] = $res['detail'];
+                    }
+                    $errors[] = $err;
+                    continue;
+                }
+                $outerBlockId = (int)($target->id ?? 0);
+                // v0.23.0 — WICHTIG: bewusst derselbe targetType wie beim Top-Level-"add"
+                // ('entry-section-added'), NICHT ein eigener "nested"-Typ. Grund:
+                // rollbackEntrySectionAdded() parst den Key OHNE festes Segment-Limit
+                // (array_pop() nimmt das LETZTE Segment als blockId, unabhängig davon wie
+                // viele Segmente davor stehen) und löst den Block ausschließlich über
+                // findNestedBlockById() auf — das funktioniert für die längere
+                // verschachtelte Key-Form "<entryId>:<fieldHandle>:<outerBlockId>:
+                // <nestedFieldHandle>:<innerBlockId>" bereits unverändert korrekt. Ein
+                // zweiter, fast identischer Rollback-Pfad wäre unnötige Redundanz.
+                $this->logChange(
+                    'entry-section-added',
+                    $id . ':' . $fieldHandle . ':' . $outerBlockId . ':' . $nestedFieldHandle . ':' . $res['block_id'],
+                    null,
+                    ['block_type' => $res['block_type'], 'position' => $res['position']],
+                    'entry-sections-patch-nested-add'
+                );
+                $applied[] = [
+                    'field_handle' => $fieldHandle,
+                    'block_id' => $outerBlockId,
+                    'nested_field_handle' => $nestedFieldHandle,
+                    'nested_block_id' => $res['block_id'],
+                    'nested_block_type' => $res['block_type'],
+                    'op' => 'add',
+                    'position' => $res['position'],
+                    'position_applied' => $res['position_applied'],
+                    'skipped_fields' => $res['skipped_fields'],
+                ];
+                $nestedStructuralDirty[$dirtyKey] = true;
+                continue;
+            }
+
+            // ── effektives Ziel ──────────────────────────────────────────────────
+            // Für remove/disable/enable/set ist das effektive Ziel entweder der äußere
+            // Block selbst (Top-Level) oder ein innerhalb dessen aufgelöster innerer Block
+            // (nested). Der ID-Pfad läuft bevorzugt über findNestedBlockById() — das ist
+            // staleness-sicher, weil es immer frisch aus der DB liest, unabhängig davon,
+            // ob $innerBlocks noch aktuell ist. Nur block_index braucht eine aktuelle Liste.
+            $effTarget = $target;
+            $effBlocks = $blocks;
+            if ($isNested) {
+                $effTarget = null;
+                if ($nestedBlockId > 0) {
+                    $direct = $this->findNestedBlockById($nestedBlockId);
+                    if ($direct !== null) {
+                        $ownerId = method_exists($direct, 'getOwnerId') ? $direct->getOwnerId() : ($direct->ownerId ?? null);
+                        $fieldIdOfDirect = $direct->fieldId ?? null;
+                        if ((int)$ownerId === (int)($target->id ?? 0) && (int)$fieldIdOfDirect === (int)$innerField->id) {
+                            $effTarget = $direct;
+                        }
+                    }
+                    if ($effTarget === null) {
+                        foreach ($innerBlocks as $b) {
+                            if ((int)($b->id ?? 0) === $nestedBlockId) {
+                                $effTarget = $b;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ($effTarget === null && $nestedBlockIndex !== null && isset($innerBlocks[$nestedBlockIndex])) {
+                    $effTarget = $innerBlocks[$nestedBlockIndex];
+                }
+                if ($effTarget === null) {
+                    $errors[] = ['index' => $i, 'error' => 'nested_block_not_found', 'field_handle' => $nestedFieldHandle, 'block_id' => $nestedBlockId, 'block_index' => $nestedBlockIndex];
+                    continue;
+                }
+                $effBlocks = $innerBlocks;
+            }
+
             // ── op:"remove" ──────────────────────────────────────────────────────
             // STRUKTURELLE Entfernung (der Block verschwindet auch im CP aus der Liste),
             // aber als Soft-Delete: deleteElement($el, false) setzt nur dateDeleted.
@@ -2849,9 +3126,9 @@ TWIG;
             // sie unsichtbar und kann durch einen späteren Reorder/Owner-Save nicht
             // nachträglich hart gelöscht werden. Rollback = restoreElement().
             if ($op === 'remove') {
-                $realBlockId = (int)($target->id ?? $blockId);
+                $realBlockId = (int)($effTarget->id ?? ($isNested ? $nestedBlockId : $blockId));
                 $pos = null;
-                foreach ($blocks as $idx => $b) {
+                foreach ($effBlocks as $idx => $b) {
                     if ((int)($b->id ?? 0) === $realBlockId) {
                         $pos = $idx;
                         break;
@@ -2859,9 +3136,9 @@ TWIG;
                 }
                 // Snapshot VOR dem Löschen — danach ist der Block über die Default-Query
                 // nicht mehr erreichbar und die Werte wären für den Rollback-Log verloren.
-                $snapshot = $this->snapshotBlock($target, $pos);
+                $snapshot = $this->snapshotBlock($effTarget, $pos);
                 try {
-                    $okDel = Craft::$app->getElements()->deleteElement($target, false);
+                    $okDel = Craft::$app->getElements()->deleteElement($effTarget, false);
                 } catch (\Throwable $e) {
                     $errors[] = ['index' => $i, 'error' => 'delete_failed', 'message' => $e->getMessage(), 'block_id' => $realBlockId];
                     continue;
@@ -2870,55 +3147,106 @@ TWIG;
                     $errors[] = ['index' => $i, 'error' => 'delete_failed', 'block_id' => $realBlockId];
                     continue;
                 }
-                $this->logChange(
-                    'entry-section-removed',
-                    $id . ':' . $fieldHandle . ':' . $realBlockId,
-                    $snapshot,
-                    ['deleted' => true],
-                    'entry-sections-patch-remove'
-                );
-                $applied[] = ['field_handle' => $fieldHandle, 'block_id' => $realBlockId, 'op' => 'remove', 'position' => $pos];
-                // Siehe op:"add": der gelöschte Block steckt weiterhin im memoisierten
-                // Feldwert von $entry. Folge-Patches auf dieses Feld lesen ab jetzt frisch.
-                $structuralDirty[$fieldHandle] = true;
+                if ($isNested) {
+                    $outerBlockId = (int)($target->id ?? 0);
+                    // v0.23.0 — bewusst 'entry-section-removed' (nicht "-nested-"), siehe
+                    // Kommentar bei op:"add" oben: rollbackEntrySectionRemoved() parst
+                    // ebenfalls segmentzahl-unabhängig und braucht keinen eigenen Typ.
+                    $this->logChange(
+                        'entry-section-removed',
+                        $id . ':' . $fieldHandle . ':' . $outerBlockId . ':' . $nestedFieldHandle . ':' . $realBlockId,
+                        $snapshot,
+                        ['deleted' => true],
+                        'entry-sections-patch-nested-remove'
+                    );
+                    $applied[] = ['field_handle' => $fieldHandle, 'block_id' => $outerBlockId, 'nested_field_handle' => $nestedFieldHandle, 'nested_block_id' => $realBlockId, 'op' => 'remove', 'position' => $pos];
+                    $nestedStructuralDirty[$dirtyKey] = true;
+                } else {
+                    $this->logChange(
+                        'entry-section-removed',
+                        $id . ':' . $fieldHandle . ':' . $realBlockId,
+                        $snapshot,
+                        ['deleted' => true],
+                        'entry-sections-patch-remove'
+                    );
+                    $applied[] = ['field_handle' => $fieldHandle, 'block_id' => $realBlockId, 'op' => 'remove', 'position' => $pos];
+                    // Siehe op:"add": der gelöschte Block steckt weiterhin im memoisierten
+                    // Feldwert von $entry. Folge-Patches auf dieses Feld lesen ab jetzt frisch.
+                    $structuralDirty[$fieldHandle] = true;
+                }
                 continue;
             }
 
             if ($op === 'disable' || $op === 'enable') {
                 $newEnabled = ($op === 'enable');
-                $beforeEnabled = (bool)($target->enabled ?? true);
-                $target->enabled = $newEnabled;
-                if (!Craft::$app->getElements()->saveElement($target)) {
-                    $errors[] = ['index' => $i, 'error' => 'save_failed', 'details' => $target->getErrors()];
+                $beforeEnabled = (bool)($effTarget->enabled ?? true);
+                $effTarget->enabled = $newEnabled;
+                if (!Craft::$app->getElements()->saveElement($effTarget)) {
+                    $errors[] = ['index' => $i, 'error' => 'save_failed', 'details' => $effTarget->getErrors()];
                     continue;
                 }
-                $realBlockId = (int)($target->id ?? $blockId);
+                $realBlockId = (int)($effTarget->id ?? ($isNested ? $nestedBlockId : $blockId));
                 // WICHTIG: eigener targetType statt "entry-section" — rollbackEntrySection()
                 // erwartet im 4. Key-Segment IMMER einen echten Custom-Field-Handle (siehe deren
                 // Docblock) und würde bei ":enabled" versuchen, ein Feld namens "enabled" zu
                 // setzen. Eigener Rollback-Pfad (rollbackEntrySectionEnabled()) vermeidet das.
-                $this->logChange(
-                    'entry-section-enabled',
-                    $id . ':' . $fieldHandle . ':' . $realBlockId,
-                    ['value' => $beforeEnabled],
-                    ['value' => $newEnabled],
-                    'entry-sections-patch-' . $op
-                );
-                $applied[] = [
-                    'field_handle' => $fieldHandle,
-                    'block_id' => $realBlockId,
-                    'op' => $op,
-                ];
+                if ($isNested) {
+                    $outerBlockId = (int)($target->id ?? 0);
+                    // v0.23.0 — bewusst 'entry-section-enabled' (nicht "-nested-"):
+                    // rollbackEntrySectionEnabled() wurde generalisiert (kein festes
+                    // Segment-Limit mehr, Auflösung über findNestedBlockById() statt
+                    // blockQueryAll()+fieldHandle) und behandelt die längere verschachtelte
+                    // Key-Form dadurch bereits korrekt. Siehe deren Docblock.
+                    $this->logChange(
+                        'entry-section-enabled',
+                        $id . ':' . $fieldHandle . ':' . $outerBlockId . ':' . $nestedFieldHandle . ':' . $realBlockId,
+                        ['value' => $beforeEnabled],
+                        ['value' => $newEnabled],
+                        'entry-sections-patch-nested-' . $op
+                    );
+                    $applied[] = [
+                        'field_handle' => $fieldHandle,
+                        'block_id' => $outerBlockId,
+                        'nested_field_handle' => $nestedFieldHandle,
+                        'nested_block_id' => $realBlockId,
+                        'op' => $op,
+                    ];
+                } else {
+                    $this->logChange(
+                        'entry-section-enabled',
+                        $id . ':' . $fieldHandle . ':' . $realBlockId,
+                        ['value' => $beforeEnabled],
+                        ['value' => $newEnabled],
+                        'entry-sections-patch-' . $op
+                    );
+                    $applied[] = [
+                        'field_handle' => $fieldHandle,
+                        'block_id' => $realBlockId,
+                        'op' => $op,
+                    ];
+                }
                 continue;
             }
 
-            // op === "set" — unveränderte Text-Patch-Logik aus v0.18.0.
+            // op === "set" — Text-Patch-Logik aus v0.18.0, v0.23.0 erweitert um (a) Link-
+            // Sub-Adressierung ("handle:url" / "handle:label") und (b) $effTarget statt
+            // $target, damit derselbe Code sowohl den Top-Level- als auch den
+            // verschachtelten Fall bedient.
+            $subFieldBase = $subField;
+            $linkPart = null;
+            if (str_contains($subField, ':')) {
+                [$maybeBase, $maybePart] = explode(':', $subField, 2);
+                if (in_array($maybePart, ['url', 'label'], true)) {
+                    $subFieldBase = $maybeBase;
+                    $linkPart = $maybePart;
+                }
+            }
             try {
-                $blockLayout = $target->getFieldLayout();
+                $blockLayout = $effTarget->getFieldLayout();
                 $blockField = null;
                 if ($blockLayout) {
                     foreach ($blockLayout->getCustomFields() as $bf) {
-                        if ($bf->handle === $subField) {
+                        if ($bf->handle === $subFieldBase) {
                             $blockField = $bf;
                             break;
                         }
@@ -2928,39 +3256,81 @@ TWIG;
                 $blockField = null;
             }
             if ($blockField === null) {
-                $errors[] = ['index' => $i, 'error' => 'sub_field_not_found', 'field_handle' => $fieldHandle, 'field' => $subField];
-                continue;
-            }
-            if (!$this->isWritableTextField($blockField, $target)) {
-                $errors[] = ['index' => $i, 'error' => 'field_not_text_writable', 'field_handle' => $fieldHandle, 'field' => $subField];
+                $errors[] = ['index' => $i, 'error' => 'sub_field_not_found', 'field_handle' => $isNested ? $nestedFieldHandle : $fieldHandle, 'field' => $subField];
                 continue;
             }
 
-            $before = $this->describeFieldValue($blockField, $target->getFieldValue($subField));
-            try {
-                $target->setFieldValue($subField, $value);
-            } catch (\Throwable $e) {
-                $errors[] = ['index' => $i, 'error' => 'set_field_value_failed', 'message' => $e->getMessage()];
-                continue;
-            }
-            if (!Craft::$app->getElements()->saveElement($target)) {
-                $errors[] = ['index' => $i, 'error' => 'save_failed', 'details' => $target->getErrors()];
-                continue;
+            if ($linkPart !== null) {
+                // v0.23.0 — Link-/Button-Felder (z. B. heroButton, faqButton — auf JEDEM
+                // Blocktyp der Pilotseite vorhanden) liefen bisher IMMER auf
+                // field_not_text_writable, weil isWritableTextField() sie explizit ablehnt
+                // (und das MUSS sie auch weiterhin, siehe deren Docblock). Sub-Adressierung
+                // umgeht das gezielt über writeLinkValue()/readLinkValue() statt über den
+                // generischen Textpfad.
+                if (!$this->isLinkField($blockField)) {
+                    $errors[] = ['index' => $i, 'error' => 'field_not_link_addressable', 'field_handle' => $isNested ? $nestedFieldHandle : $fieldHandle, 'field' => $subField];
+                    continue;
+                }
+                $beforeLink = $this->readLinkValue($effTarget, $subFieldBase);
+                $before = $beforeLink[$linkPart] ?? null;
+                [$okWrite, $writeErr] = $this->writeLinkValue($effTarget, $blockField, $linkPart, $value);
+                if (!$okWrite) {
+                    $errors[] = ['index' => $i, 'error' => $writeErr ?? 'set_field_value_failed', 'field_handle' => $isNested ? $nestedFieldHandle : $fieldHandle, 'field' => $subField];
+                    continue;
+                }
+                if (!Craft::$app->getElements()->saveElement($effTarget)) {
+                    $errors[] = ['index' => $i, 'error' => 'save_failed', 'details' => $effTarget->getErrors()];
+                    continue;
+                }
+            } else {
+                if (!$this->isWritableTextField($blockField, $effTarget)) {
+                    $errors[] = ['index' => $i, 'error' => 'field_not_text_writable', 'field_handle' => $isNested ? $nestedFieldHandle : $fieldHandle, 'field' => $subField];
+                    continue;
+                }
+                $before = $this->describeFieldValue($blockField, $effTarget->getFieldValue($subField));
+                try {
+                    $effTarget->setFieldValue($subField, $value);
+                } catch (\Throwable $e) {
+                    $errors[] = ['index' => $i, 'error' => 'set_field_value_failed', 'message' => $e->getMessage()];
+                    continue;
+                }
+                if (!Craft::$app->getElements()->saveElement($effTarget)) {
+                    $errors[] = ['index' => $i, 'error' => 'save_failed', 'details' => $effTarget->getErrors()];
+                    continue;
+                }
             }
 
-            $realBlockId = (int)($target->id ?? $blockId);
-            $this->logChange(
-                'entry-section',
-                $id . ':' . $fieldHandle . ':' . $realBlockId . ':' . $subField,
-                ['value' => $before],
-                ['value' => $value],
-                'entry-sections-patch'
-            );
-            $applied[] = [
-                'field_handle' => $fieldHandle,
-                'block_id' => $realBlockId,
-                'field' => $subField,
-            ];
+            $realBlockId = (int)($effTarget->id ?? ($isNested ? $nestedBlockId : $blockId));
+            if ($isNested) {
+                $outerBlockId = (int)($target->id ?? 0);
+                $this->logChange(
+                    'entry-section-nested',
+                    $id . ':' . $fieldHandle . ':' . $outerBlockId . ':' . $nestedFieldHandle . ':' . $realBlockId . ':' . $subField,
+                    ['value' => $before],
+                    ['value' => $value],
+                    'entry-sections-patch-nested'
+                );
+                $applied[] = [
+                    'field_handle' => $fieldHandle,
+                    'block_id' => $outerBlockId,
+                    'nested_field_handle' => $nestedFieldHandle,
+                    'nested_block_id' => $realBlockId,
+                    'field' => $subField,
+                ];
+            } else {
+                $this->logChange(
+                    'entry-section',
+                    $id . ':' . $fieldHandle . ':' . $realBlockId . ':' . $subField,
+                    ['value' => $before],
+                    ['value' => $value],
+                    'entry-sections-patch'
+                );
+                $applied[] = [
+                    'field_handle' => $fieldHandle,
+                    'block_id' => $realBlockId,
+                    'field' => $subField,
+                ];
+            }
         }
 
         $reorderResult = null;
@@ -3020,14 +3390,22 @@ TWIG;
      *          und afterSave() schreibt 'sortOrder' => $this->sortOrder ?? 0 —
      *          es gibt KEIN Auto-Append, sortOrder MUSS gesetzt werden.
      *
-     * @param Entry $entry Der Owner-Entry (Seite)
-     * @param mixed $topField Matrix-/Neo-Feld
+     * v0.23.0 — $owner statt striktem Entry $entry: für verschachtelte "add"-Patches
+     * (Matrix-in-Matrix) ist der Owner NICHT die Seite, sondern der äußere Block
+     * (unter Craft 5 selbst ein Entry, unter Craft 4 ein MatrixBlock). Alle Zugriffe
+     * unten nutzen deshalb nur die Eigenschaften, die BEIDE Owner-Arten haben
+     * (id, siteId) statt Entry-spezifischer Methoden — mit Ausnahme von
+     * setPrimaryOwner()/setOwner(), die im Craft-5-Zweig generisch jedes
+     * ElementInterface akzeptieren (verifiziert gegen NestedElementTrait).
+     *
+     * @param mixed $owner Der Owner (Seiten-Entry ODER äußerer Matrix-Block)
+     * @param mixed $topField Matrix-/Neo-Feld (auf dem Field-Layout von $owner)
      * @param array $existingBlocks Aktueller Blockbestand (aus blockQueryAll())
      * @param array $patch Der Patch-Eintrag mit block_type/fields/position/enabled/title
      * @return array ['error'=>…, 'detail'=>…] oder ['ok'=>true, 'block_id',
      *               'block_type', 'position', 'position_applied', 'skipped_fields']
      */
-    private function createMatrixBlockElement(Entry $entry, mixed $topField, array $existingBlocks, array $patch): array
+    private function createMatrixBlockElement(mixed $owner, mixed $topField, array $existingBlocks, array $patch): array
     {
         // Neo verwaltet Blöcke über eine eigene Struktur (level/parent) und einen
         // eigenen Service — ein blindes new Block() würde dort inkonsistente
@@ -3068,9 +3446,9 @@ TWIG;
             $block = new Entry();
             $block->fieldId = (int)$topField->id;
             $block->typeId = (int)$blockType->id;
-            $block->setPrimaryOwner($entry);
-            $block->setOwner($entry);
-            $block->siteId = $entry->siteId;
+            $block->setPrimaryOwner($owner);
+            $block->setOwner($owner);
+            $block->siteId = $owner->siteId;
             $block->enabled = $enabled;
             // sortOrder bewusst NICHT setzen -> saveOwnership() hängt hinten an.
             $title = (string)($patch['title'] ?? '');
@@ -3091,8 +3469,8 @@ TWIG;
             $block = new $cls();
             $block->fieldId = (int)$topField->id;
             $block->typeId = (int)$blockType->id;
-            $block->ownerId = (int)$entry->id;
-            $block->siteId = $entry->siteId;
+            $block->ownerId = (int)$owner->id;
+            $block->siteId = $owner->siteId;
             $block->sortOrder = count($existingBlocks) + 1;
             $block->enabled = $enabled;
         }
@@ -3116,7 +3494,19 @@ TWIG;
             }
             foreach ($fieldsIn as $subHandle => $value) {
                 $subHandle = (string)$subHandle;
-                if (!isset($subFields[$subHandle])) {
+                // v0.23.0 — Link-Sub-Adressierung auch beim Anlegen: "heroButton:url" /
+                // "heroButton:label" darf gleich beim Erzeugen des Blocks mitgegeben
+                // werden, statt einen zweiten op:"set"-Aufruf zu brauchen.
+                $subHandleBase = $subHandle;
+                $subLinkPart = null;
+                if (str_contains($subHandle, ':')) {
+                    [$maybeBase, $maybePart] = explode(':', $subHandle, 2);
+                    if (in_array($maybePart, ['url', 'label'], true)) {
+                        $subHandleBase = $maybeBase;
+                        $subLinkPart = $maybePart;
+                    }
+                }
+                if (!isset($subFields[$subHandleBase])) {
                     $skipped[] = ['field' => $subHandle, 'reason' => 'sub_field_not_found'];
                     continue;
                 }
@@ -3124,15 +3514,26 @@ TWIG;
                     $skipped[] = ['field' => $subHandle, 'reason' => 'value_not_string'];
                     continue;
                 }
+                if ($subLinkPart !== null) {
+                    if (!$this->isLinkField($subFields[$subHandleBase])) {
+                        $skipped[] = ['field' => $subHandle, 'reason' => 'field_not_link_addressable'];
+                        continue;
+                    }
+                    [$okW] = $this->writeLinkValue($block, $subFields[$subHandleBase], $subLinkPart, $value);
+                    if (!$okW) {
+                        $skipped[] = ['field' => $subHandle, 'reason' => 'set_field_value_failed'];
+                    }
+                    continue;
+                }
                 // Zweiter Parameter bewusst null: der Block existiert noch nicht,
                 // also greift nur die strenge Klassen-Prüfung (PlainText/CKEditor/
                 // Redactor). Alles andere landet nachvollziehbar in skipped_fields.
-                if (!$this->isWritableTextField($subFields[$subHandle], null)) {
+                if (!$this->isWritableTextField($subFields[$subHandleBase], null)) {
                     $skipped[] = ['field' => $subHandle, 'reason' => 'field_not_text_writable'];
                     continue;
                 }
                 try {
-                    $block->setFieldValue($subHandle, $value);
+                    $block->setFieldValue($subHandleBase, $value);
                 } catch (\Throwable $e) {
                     $skipped[] = ['field' => $subHandle, 'reason' => 'set_field_value_failed'];
                 }
@@ -3163,11 +3564,16 @@ TWIG;
             $wantPos = max(0, min((int)$wantPos, count($ids)));
             array_splice($ids, $wantPos, 0, [$newId]);
             try {
-                // WICHTIG: NICHT auf $entry anwenden — dessen Matrix-Wert ist im
+                // WICHTIG: NICHT auf $owner anwenden — dessen Matrix-Wert ist im
                 // laufenden Patch-Loop memoisiert; ein Delta-Save darauf würde die
                 // Blockliste der nachfolgenden Patches vergiften. Frische Kopie laden.
-                // (v0.22.0: identisches Laden wie in reloadEntry() — dorthin ausgelagert.)
-                $fresh = $this->reloadEntry($entry);
+                // v0.23.0: findNestedBlockById() statt reloadEntry() — $owner ist beim
+                // verschachtelten "add" kein craft\elements\Entry (Craft 4: MatrixBlock),
+                // und selbst unter Craft 5 wäre reloadEntry()'s Entry::find() für einen
+                // äußeren Block zwar zufällig treffend, aber semantisch der falsche
+                // Helfer. findNestedBlockById() ist rein lesend und versions-/
+                // plugin-unabhängig für BEIDE Owner-Arten korrekt (siehe deren Docblock).
+                $fresh = $this->findNestedBlockById((int)($owner->id ?? 0), false, $owner->siteId ?? null);
                 if ($fresh !== null) {
                     // Regel 3: reines Umsortieren = NUR sortOrder, kein entries-Key.
                     $fresh->setFieldValue((string)$topField->handle, ['sortOrder' => $ids]);
@@ -3406,6 +3812,32 @@ TWIG;
         if ($field instanceof PlainText || $cls === 'craft\\ckeditor\\Field' || $cls === 'craft\\redactor\\Field') {
             return true;
         }
+        // v0.23.0 — Link-Felder NIE über den generischen Textpfad, auch nicht über den
+        // string|null-Fallback unten. Begründung siehe isLinkField()/writeLinkValue():
+        // Link-Felder laufen ausschließlich über die Sub-Adressierung "<handle>:url"
+        // bzw. "<handle>:label".
+        if ($this->isLinkField($field)) {
+            return false;
+        }
+        // v0.23.0 — bekannte native Craft-Feldklassen, deren AKTUELLER Wert bei einem
+        // frisch angelegten/leeren Feld NULL ist, obwohl das Feld semantisch kein
+        // Fließtext ist (Number, Date/Time, Money, Color, Dropdown/RadioButtons/
+        // Checkboxes/MultiSelect, Table). Der string|null-Fallback unten wurde für
+        // "einfache Textarea-artige Drittanbieter-Felder" eingeführt — genau diese
+        // Klassen sind aber Craft-nativ bekannt und sollen NIE hindurchrutschen, nur
+        // weil ihr Feld noch leer ist. Explizite Denyliste statt Version/Instanz-
+        // Prüfung, damit Drittanbieter-Textfelder (das eigentliche Ziel des Fallbacks)
+        // weiterhin funktionieren.
+        $nonTextNativeClasses = [
+            'craft\\fields\\Number', 'craft\\fields\\Date', 'craft\\fields\\Time',
+            'craft\\fields\\Money', 'craft\\fields\\Color', 'craft\\fields\\Dropdown',
+            'craft\\fields\\RadioButtons', 'craft\\fields\\Checkboxes', 'craft\\fields\\MultiSelect',
+            'craft\\fields\\Table', 'craft\\fields\\Lightswitch', 'craft\\fields\\Icon',
+            'craft\\fields\\Country', 'craft\\fields\\Range',
+        ];
+        if (in_array($cls, $nonTextNativeClasses, true)) {
+            return false;
+        }
         // op:"add" — hier gibt es noch keinen Block, dessen aktueller Wert
         // befragt werden könnte. Dann bleibt es bewusst bei der strengen
         // Klassen-Prüfung oben: lieber ein Feld in skipped_fields melden, als
@@ -3420,8 +3852,169 @@ TWIG;
         }
         // is_string() statt is_scalar(): Number-/Lightswitch-/Date-artige Felder haben
         // ebenfalls skalare Werte (int/float/bool), sind aber keine "textartigen" Felder
-        // im Sinne dieses Endpoints (siehe CHANGELOG: "einfacher String-Wert").
+        // im Sinne dieses Endpoints (siehe CHANGELOG: "einfacher String-Wert"). Die
+        // native Denyliste oben faengt den Fall ab, dass genau diese Felder LEER (null)
+        // sind und hier sonst faelschlich durchgerutscht waeren.
         return is_string($current) || $current === null;
+    }
+
+    /**
+     * v0.23.0 — erkennt craft\fields\Link per Klassenstring statt instanceof: die
+     * Klasse existiert in Craft 4 nicht und wird deshalb bewusst NICHT importiert
+     * (das Plugin unterstützt weiterhin ^4.0.0|^5.0.0, siehe Regel 1 im Skill).
+     * is_subclass_of() zusätzlich, falls ein Drittanbieter Link erweitert.
+     */
+    private function isLinkField(mixed $field): bool
+    {
+        if (!is_object($field)) {
+            return false;
+        }
+        $cls = get_class($field);
+        return $cls === 'craft\\fields\\Link' || is_subclass_of($field, 'craft\\fields\\Link');
+    }
+
+    /**
+     * v0.23.0 — liest URL + Label eines Link-Feldwerts, unabhängig davon, ob Craft
+     * ihn als String, Array oder Objekt liefert (variiert je nach Craft-Minor-Version
+     * und Link-Typ-Konfiguration — gegen den echten Wert geprüft statt geraten).
+     */
+    private function readLinkValue(mixed $block, string $handle): array
+    {
+        try {
+            $value = $block->getFieldValue($handle);
+        } catch (\Throwable $e) {
+            return ['url' => null, 'label' => null];
+        }
+        if ($value === null) {
+            return ['url' => null, 'label' => null];
+        }
+        if (is_string($value)) {
+            return ['url' => $value, 'label' => null];
+        }
+        if (is_array($value)) {
+            return [
+                'url' => isset($value['value']) ? (string)$value['value'] : (isset($value['url']) ? (string)$value['url'] : null),
+                'label' => isset($value['label']) ? (string)$value['label'] : null,
+            ];
+        }
+        if (is_object($value)) {
+            $url = null;
+            $label = null;
+            foreach (['getUrl', 'getValue'] as $m) {
+                if ($url === null && method_exists($value, $m)) {
+                    try {
+                        $url = (string)$value->$m();
+                    } catch (\Throwable $e) {
+                    }
+                }
+            }
+            if ($url === null) {
+                try {
+                    $url = (string)$value;
+                } catch (\Throwable $e) {
+                    $url = null;
+                }
+            }
+            foreach (['label', 'linkText'] as $p) {
+                if ($label === null && isset($value->$p)) {
+                    $label = (string)$value->$p;
+                }
+            }
+            if ($label === null && method_exists($value, 'getLabel')) {
+                try {
+                    $label = (string)$value->getLabel();
+                } catch (\Throwable $e) {
+                    $label = null;
+                }
+            }
+            return ['url' => $url, 'label' => $label];
+        }
+        return ['url' => null, 'label' => null];
+    }
+
+    /**
+     * v0.23.0 — schreibt URL ODER Label eines Link-Feldwerts, unter Erhalt des
+     * jeweils anderen Teils. Craft normalisiert ein Array mit value/label/type/target
+     * zuverlaessig zu einem Link-Wert (verifiziert gegen craft\fields\Link::
+     * normalizeValue()).
+     *
+     * @return array{0: bool, 1: ?string} [erfolgreich, fehlercode]
+     */
+    private function writeLinkValue(mixed $block, mixed $field, string $part, string $value): array
+    {
+        $handle = (string)$field->handle;
+        $current = $this->readLinkValue($block, $handle);
+
+        if ($part === 'label' && !(bool)($field->showLabelField ?? false)) {
+            return [false, 'link_label_disabled'];
+        }
+
+        $payload = [
+            'value' => $part === 'url' ? $value : (string)($current['url'] ?? ''),
+            'label' => $part === 'label' ? $value : (string)($current['label'] ?? ''),
+            'type' => 'url',
+            'target' => '',
+        ];
+        // Eine leere URL mit gesetztem Label waere ein halber Button — dann lieber
+        // ehrlich abbrechen, als etwas Kaputtes zu speichern.
+        if ($part === 'label' && $payload['value'] === '') {
+            return [false, 'link_url_missing'];
+        }
+
+        try {
+            $block->setFieldValue($handle, $payload);
+        } catch (\Throwable $e) {
+            return [false, 'set_field_value_failed'];
+        }
+        return [true, null];
+    }
+
+    /**
+     * v0.23.0 — gemeinsamer Rollback-Schreibpfad für op:"set", link-fähig: erkennt ein
+     * "handle:url"/"handle:label"-Sub-adressiertes subField am Doppelpunkt (echte
+     * Craft-Feld-Handles können keinen Doppelpunkt enthalten, daher eindeutig) und
+     * schreibt dann über writeLinkValue() zurück statt über den generischen
+     * setFieldValue()-Pfad — spiegelt exakt die Schreiblogik aus applyEntrySectionPatches()
+     * op:"set", nur in Rückwärtsrichtung. Genutzt von rollbackEntrySection() (Top-Level)
+     * UND rollbackEntrySectionNested() (verschachtelt) — beide haben denselben
+     * "letztes Key-Segment ist subField"-Vertrag.
+     *
+     * @return array{0: bool, 1: ?string} [erfolgreich, fehlercode]
+     */
+    private function restoreTextOrLinkField(mixed $block, string $subField, mixed $beforeValue): array
+    {
+        if (str_contains($subField, ':')) {
+            [$handle, $part] = explode(':', $subField, 2);
+            if (in_array($part, ['url', 'label'], true)) {
+                $field = null;
+                try {
+                    $layout = $block->getFieldLayout();
+                    if ($layout !== null) {
+                        foreach ($layout->getCustomFields() as $f) {
+                            if ($f->handle === $handle) {
+                                $field = $f;
+                                break;
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    $field = null;
+                }
+                if ($field !== null && $this->isLinkField($field)) {
+                    return $this->writeLinkValue($block, $field, $part, (string)$beforeValue);
+                }
+                // Feld nicht mehr auffindbar oder inzwischen kein Link-Feld mehr —
+                // sauber fehlschlagen statt blind auf setFieldValue("handle:url", …)
+                // umzufallen, das garantiert scheitern würde.
+                return [false, 'set_field_value_failed'];
+            }
+        }
+        try {
+            $block->setFieldValue($subField, (string)$beforeValue);
+        } catch (\Throwable $e) {
+            return [false, 'set_field_value_failed'];
+        }
+        return [true, null];
     }
 
     /**
@@ -5575,7 +6168,30 @@ TWIG;
             ->limit($limit)
             ->all();
 
-        $entries = array_map(function (array $row) {
+        // v0.25.0 — additiv: targetKey ist bei targetType "entry" nur die numerische
+        // Entry-ID, inhaltlich blind für jede Übersicht (der Worker zeigte bislang
+        // "FAQ-Einbau (Entry #123)" statt eines echten Seitentitels). Ein einziger
+        // Batch-Query löst Titel + URL für ALLE im aktuellen Fenster vorkommenden
+        // Entry-IDs auf einmal auf — kein N+1-Query pro Zeile. Entries, die seither
+        // gelöscht wurden, tauchen im Ergebnis einfach nicht auf (fail-soft: Response
+        // liefert dann title:null/url:null, Konsument fällt auf die alte Anzeige zurück).
+        $entryIds = array_values(array_unique(array_map(
+            static fn(array $r) => (int)$r['targetKey'],
+            array_filter($rows, static fn(array $r) => $r['targetType'] === 'entry')
+        )));
+        $entryMeta = [];
+        if ($entryIds) {
+            foreach (Entry::find()->id($entryIds)->status(null)->all() as $e) {
+                try {
+                    $entryMeta[$e->id] = ['title' => $e->title, 'url' => $e->getUrl()];
+                } catch (\Throwable $ex) {
+                    $entryMeta[$e->id] = ['title' => $e->title, 'url' => null];
+                }
+            }
+        }
+
+        $entries = array_map(function (array $row) use ($entryMeta) {
+            $meta = $row['targetType'] === 'entry' ? ($entryMeta[(int)$row['targetKey']] ?? null) : null;
             return [
                 'rollback_id' => 'rb_' . $row['id'],
                 'operation_type' => $row['beforeJson'] === null ? 'creation' : 'mutation',
@@ -5583,6 +6199,15 @@ TWIG;
                 'action' => $row['targetKey'],
                 'status' => $row['rolledBack'] ? 'restored' : 'applied',
                 'created_at' => $row['dateCreated'],
+                // v0.24.0 — additiv: der Worker matcht FAQ-Einträge (kind "entry", targetKey
+                // ist nur die Entry-ID, also inhaltlich blind) über ein Muster im `note`-Text
+                // (z. B. "faq: eingefügt"), analog zum WordPress-Pfad, der dafür `action`/`type`
+                // nutzt. Ohne dieses Feld bliebe die FAQ-Übersicht für Craft leer, selbst mit
+                // logChange() in /deon-ai/faq.
+                'note' => $row['note'],
+                // v0.25.0 — additiv, siehe Kommentar oben am Batch-Query.
+                'title' => $meta['title'] ?? null,
+                'url' => $meta['url'] ?? null,
             ];
         }, $rows);
 
@@ -5654,6 +6279,7 @@ TWIG;
                 'hygiene' => $this->rollbackHygiene($log['targetKey'], $before),
                 'entry' => $this->rollbackEntry($log['targetKey'], $before),
                 'entry-section' => $this->rollbackEntrySection($log['targetKey'], $before),
+                'entry-section-nested' => $this->rollbackEntrySectionNested($log['targetKey'], $before),
                 'entry-section-enabled' => $this->rollbackEntrySectionEnabled($log['targetKey'], $before),
                 'entry-section-order' => $this->rollbackEntrySectionOrder($log['targetKey'], $before),
                 'entry-section-added' => $this->rollbackEntrySectionAdded($log['targetKey'], $before),
@@ -5733,6 +6359,7 @@ TWIG;
         'hygiene' => 'robots.txt/llms.txt',
         'entry' => 'Blog-Entry',
         'entry-section' => 'Block-Feld',
+        'entry-section-nested' => 'Verschachteltes Block-Feld',
         'entry-section-enabled' => 'Sektion ein-/ausgeblendet',
         'entry-section-order' => 'Sektions-Reihenfolge',
         'entry-section-added' => 'Sektion hinzugefügt',
@@ -5957,10 +6584,57 @@ TWIG;
             return ['ok' => false, 'error' => 'block_no_longer_exists'];
         }
 
-        try {
-            $target->setFieldValue($subField, (string)$before['value']);
-        } catch (\Throwable $e) {
-            return ['ok' => false, 'error' => 'set_field_value_failed'];
+        // v0.23.0 — link-fähig: subField kann "handle:url"/"handle:label" sein, wenn der
+        // ursprüngliche Patch ein Link-/Button-Feld über die neue Sub-Adressierung
+        // beschrieben hat. Siehe restoreTextOrLinkField().
+        [$okRestore, $restoreErr] = $this->restoreTextOrLinkField($target, $subField, $before['value']);
+        if (!$okRestore) {
+            return ['ok' => false, 'error' => $restoreErr ?? 'set_field_value_failed'];
+        }
+        if (!Craft::$app->getElements()->saveElement($target)) {
+            return ['ok' => false, 'error' => 'save_failed', 'details' => $target->getErrors()];
+        }
+        return ['ok' => true, 'action' => 'restored'];
+    }
+
+    /**
+     * v0.23.0 — Rollback eines verschachtelten op:"set"-Patches (Matrix-in-Matrix, z. B.
+     * ein einzelnes FAQ-Item innerhalb einer faqSection). targetKey-Format:
+     * "<entryId>:<fieldHandle>:<outerBlockId>:<nestedFieldHandle>:<innerBlockId>:<subField>"
+     * (6 Segmente — daher eigener targetType statt Wiederverwendung von
+     * rollbackEntrySection(), das fest auf 4 Segmente parst).
+     *
+     * Der äußere Block wird für die Auflösung NICHT gebraucht: der innere Block lässt
+     * sich, genau wie bei rollbackEntrySectionAdded()/Removed()/Enabled(), direkt und
+     * versions-/plugin-unabhängig über findNestedBlockById() finden — seine ID ist
+     * global eindeutig, unabhängig davon, unter welchem äußeren Block er hängt.
+     */
+    private function rollbackEntrySectionNested(string $targetKey, ?array $before): array
+    {
+        $parts = explode(':', $targetKey, 6);
+        if (count($parts) !== 6 || $before === null || !array_key_exists('value', $before)) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+        [$entryId, , , , $innerBlockId, $subField] = $parts;
+        $innerBlockId = (int)$innerBlockId;
+        if ($innerBlockId <= 0 || $subField === '') {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
+
+        $siteId = null;
+        $entry = Entry::find()->id((int)$entryId)->status(null)->one();
+        if ($entry !== null) {
+            $siteId = $entry->siteId;
+        }
+
+        $target = $this->findNestedBlockById($innerBlockId, false, $siteId);
+        if ($target === null) {
+            return ['ok' => false, 'error' => 'block_no_longer_exists'];
+        }
+
+        [$okRestore, $restoreErr] = $this->restoreTextOrLinkField($target, $subField, $before['value']);
+        if (!$okRestore) {
+            return ['ok' => false, 'error' => $restoreErr ?? 'set_field_value_failed'];
         }
         if (!Craft::$app->getElements()->saveElement($target)) {
             return ['ok' => false, 'error' => 'save_failed', 'details' => $target->getErrors()];
@@ -5970,36 +6644,38 @@ TWIG;
 
     /**
      * v0.20.0 — Rollback eines op:"disable"/"enable"-Patches (siehe applyEntrySectionPatches()).
-     * targetKey-Format: "<entryId>:<fieldHandle>:<blockId>" (3 Segmente, KEIN subField — daher
-     * eigener targetType statt Wiederverwendung von rollbackEntrySection()).
+     * targetKey-Format Top-Level: "<entryId>:<fieldHandle>:<blockId>" (3 Segmente).
+     *
+     * v0.23.0 — generalisiert für verschachtelte Patches: targetKey-Format dort
+     * "<entryId>:<fieldHandle>:<outerBlockId>:<nestedFieldHandle>:<innerBlockId>"
+     * (5 Segmente). KEIN festes Segment-Limit mehr — das LETZTE Segment ist immer die
+     * Block-ID (egal ob Top-Level oder verschachtelt), das ERSTE immer die Entry-ID.
+     * Die Auflösung läuft jetzt über findNestedBlockById() statt blockQueryAll() +
+     * fieldHandle: das ist sowohl versions-/plugin-unabhängig als auch — genau wie die
+     * alte blockQueryAll()-Lösung — deaktivierte Blöcke einschließend (status(null)),
+     * und macht fieldHandle für die Auflösung selbst überflüssig (er bleibt nur zur
+     * Dokumentation/Anzeige im Key erhalten). Dasselbe Muster wie
+     * rollbackEntrySectionAdded()/Removed(), die schon vorher so parsten.
      */
     private function rollbackEntrySectionEnabled(string $targetKey, ?array $before): array
     {
-        $parts = explode(':', $targetKey, 3);
-        if (count($parts) !== 3 || $before === null || !array_key_exists('value', $before)) {
+        $parts = explode(':', $targetKey);
+        if (count($parts) < 3 || $before === null || !array_key_exists('value', $before)) {
             return ['ok' => false, 'error' => 'invalid_rollback_target'];
         }
-        [$entryId, $fieldHandle, $blockId] = $parts;
+        $blockId = (int)array_pop($parts);
+        $entryId = (int)$parts[0];
+        if ($blockId <= 0) {
+            return ['ok' => false, 'error' => 'invalid_rollback_target'];
+        }
 
-        $entry = Entry::find()->id((int)$entryId)->status(null)->one();
-        if (!$entry) {
-            return ['ok' => false, 'error' => 'entry_no_longer_exists'];
+        $siteId = null;
+        $entry = Entry::find()->id($entryId)->status(null)->one();
+        if ($entry !== null) {
+            $siteId = $entry->siteId;
         }
-        try {
-            // v0.20.1: blockQueryAll() ist hier ZWINGEND — dieser Rollback-Pfad existiert genau
-            // dafür, einen deaktivierten Block wieder zu aktivieren. Mit der Default-Query
-            // (status = enabled) wäre der Block unsichtbar und der Rollback strukturell unmöglich.
-            $blocks = $this->blockQueryAll($entry->getFieldValue($fieldHandle));
-        } catch (\Throwable $e) {
-            return ['ok' => false, 'error' => 'block_query_failed'];
-        }
-        $target = null;
-        foreach ($blocks as $b) {
-            if ((int)($b->id ?? 0) === (int)$blockId) {
-                $target = $b;
-                break;
-            }
-        }
+
+        $target = $this->findNestedBlockById($blockId, false, $siteId);
         if ($target === null) {
             return ['ok' => false, 'error' => 'block_no_longer_exists'];
         }
