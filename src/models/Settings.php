@@ -3,6 +3,7 @@
 namespace deonai\craftconnect\models;
 
 use craft\base\Model;
+use craft\helpers\App;
 
 class Settings extends Model
 {
@@ -88,6 +89,16 @@ class Settings extends Model
      * analog zu allowNavEdit.
      */
     public bool $allowAbTest = false;
+
+    /**
+     * Schlüssel mit aufgelöster Env-Variable (das Feld schlägt `$NAME` vor).
+     * Ein nicht auflösbarer Verweis ergibt '' und gilt damit nie als Schlüssel.
+     */
+    public function resolvedApiKey(): string
+    {
+        $key = (string)App::parseEnv($this->apiKey);
+        return str_starts_with($key, '$') ? '' : $key;
+    }
 
     public function defineRules(): array
     {

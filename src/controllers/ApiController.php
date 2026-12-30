@@ -9,6 +9,7 @@ use craft\fields\Assets as AssetsField;
 use craft\fields\Matrix as MatrixField;
 use craft\fields\PlainText;
 use craft\fieldlayoutelements\CustomField;
+use craft\fieldlayoutelements\entries\EntryTitleField;
 use craft\helpers\Assets as AssetsHelper;
 use craft\helpers\FileHelper;
 use craft\helpers\StringHelper;
@@ -36,7 +37,8 @@ class ApiController extends Controller
     {
         $settings = Plugin::getInstance()->getSettings();
         $sent = Craft::$app->getRequest()->getHeaders()->get('X-Deon-Key') ?? '';
-        if (empty($settings->apiKey) || !hash_equals($settings->apiKey, (string)$sent)) {
+        $apiKey = $settings->resolvedApiKey();
+        if ($apiKey === '' || !hash_equals($apiKey, (string)$sent)) {
             throw new ForbiddenHttpException('Invalid API key');
         }
     }
@@ -1368,7 +1370,7 @@ class ApiController extends Controller
 
             $fieldLayout = new FieldLayout(['type' => Entry::class]);
             $fieldLayout->setTabs([
-                ['name' => 'Content', 'elements' => [new CustomField($field)]],
+                ['name' => 'Content', 'elements' => [new EntryTitleField(), new CustomField($field)]],
             ]);
             $entryType->setFieldLayout($fieldLayout);
 
@@ -1830,7 +1832,8 @@ class ApiController extends Controller
         $entryType->handle = $handle;
         $entryType->hasTitleField = true;
 
-        $elements = [new CustomField($bodyField)];
+        // Craft 5 leitet hasTitleField aus dem Feld-Layout ab: ohne EntryTitleField gibt es keinen Titel.
+        $elements = [new EntryTitleField(), new CustomField($bodyField)];
         if ($imageField) {
             $elements[] = new CustomField($imageField);
         }
@@ -1974,6 +1977,13 @@ class ApiController extends Controller
             return 'missing';
         }
         $entryType->hasTitleField = true;
+        $layout = $entryType->getFieldLayout();
+        $tabs = $layout->getTabs();
+        if ($tabs && !$layout->isFieldIncluded('title')) {
+            $tabs[0]->setElements([new EntryTitleField(), ...$tabs[0]->getElements()]);
+            $layout->setTabs($tabs);
+            $entryType->setFieldLayout($layout);
+        }
         if (!$this->sectionsService()->saveEntryType($entryType)) {
             return 'missing';
         }
@@ -5147,8 +5157,8 @@ TWIG;
         if ($exp < time() - 5 || $exp > time() + 600) {
             return false;
         }
-        $apiKey = Plugin::getInstance()->getSettings()->apiKey;
-        if (empty($apiKey)) {
+        $apiKey = Plugin::getInstance()->getSettings()->resolvedApiKey();
+        if ($apiKey === '') {
             return false;
         }
         $expected = hash_hmac('sha256', $url . ':' . $exp, $apiKey, true);
