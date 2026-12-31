@@ -5856,7 +5856,7 @@ TWIG;
         $this->saveJsonConfig('ab_config', $config);
         return $this->asJson([
             'success' => true,
-            'ab_enabled' => (bool)($config['enabled'] ?? true),
+            'ab_enabled' => Plugin::TRACKING_CONSENT && (bool)($config['enabled'] ?? true),
             'anti_flicker' => (bool)($config['anti_flicker'] ?? false),
             'store_id' => (string)($config['store_id'] ?? ''),
         ]);
@@ -5868,7 +5868,7 @@ TWIG;
         $this->requireDeonKey();
         $config = Plugin::getInstance()->getJsonConfig('ab_config');
         return $this->asJson([
-            'ab_enabled' => (bool)($config['enabled'] ?? true),
+            'ab_enabled' => Plugin::TRACKING_CONSENT && (bool)($config['enabled'] ?? true),
             'anti_flicker' => (bool)($config['anti_flicker'] ?? false),
             'store_id' => (string)($config['store_id'] ?? ''),
             'script_url' => 'https://audit.deon-ai.de/sdk.js',
@@ -5894,7 +5894,7 @@ TWIG;
         $this->saveJsonConfig('tracker_config', $config);
         return $this->asJson([
             'success' => true,
-            'tracker_enabled' => (bool)($config['enabled'] ?? true),
+            'tracker_enabled' => Plugin::TRACKING_CONSENT && (bool)($config['enabled'] ?? true),
             'consent_mode' => (string)($config['consent_mode'] ?? 'auto'),
             'cmp_detected' => '',
         ]);
@@ -5906,7 +5906,7 @@ TWIG;
         $this->requireDeonKey();
         $config = Plugin::getInstance()->getJsonConfig('tracker_config');
         return $this->asJson([
-            'tracker_enabled' => (bool)($config['enabled'] ?? true),
+            'tracker_enabled' => Plugin::TRACKING_CONSENT && (bool)($config['enabled'] ?? true),
             'consent_mode' => (string)($config['consent_mode'] ?? 'auto'),
             'cmp_detected' => '',
         ]);

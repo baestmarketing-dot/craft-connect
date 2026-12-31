@@ -278,6 +278,13 @@ class Plugin extends BasePlugin
 
     // ─── Frontend-Patching ────────────────────────────────────────────────
 
+    /**
+     * Tracking-Skript, Section-Tests und A/B-Tests setzen Cookies oder rufen einen
+     * fremden Server. Sie laufen erst nach Zustimmung in Seekrise. Dieses Plugin kann
+     * die Zustimmung nicht empfangen, deshalb bleibt alles drei aus.
+     */
+    public const TRACKING_CONSENT = false;
+
     private function patchHtmlResponse(Response $response): void
     {
         try {
@@ -340,7 +347,7 @@ class Plugin extends BasePlugin
             // 3) Deon SDK (Tracking, Conversions, A/B-Varianten). Zusätzlich zum
             // CP-Setting remote abschaltbar über /deon-ai/configure-tracker.
             $trackerEnabled = (bool)($this->getJsonConfig('tracker_config')['enabled'] ?? true);
-            if ($settings->injectSdk && $trackerEnabled && !empty($settings->siteId)) {
+            if (self::TRACKING_CONSENT && $settings->injectSdk && $trackerEnabled && !empty($settings->siteId)) {
                 $inject .= '<script src="https://audit.deon-ai.de/sdk.js" data-site-id="'
                     . htmlspecialchars($settings->siteId, ENT_QUOTES) . '"'
                     . (!empty($settings->sdkKey) ? ' data-key="' . htmlspecialchars($settings->sdkKey, ENT_QUOTES) . '"' : '')
@@ -363,11 +370,13 @@ class Plugin extends BasePlugin
 
             // 6) Section-Test: läuft für den gerenderten Entry ein Test, sieht die
             // Hälfte der Besucher (Server-Cookie-Split, 50/50) den Varianten-Body.
-            $html = $this->applySectionTestSplit($html, $response);
+            if (self::TRACKING_CONSENT) {
+                $html = $this->applySectionTestSplit($html, $response);
+            }
 
             // 7) A/B-Varianten-Snippet: Selector-basierte Frontend-Änderungen,
             // Cookie-Split im Browser (Port des WP-wp_head-Snippets).
-            $abSnippet = $this->renderAbVariantSnippet();
+            $abSnippet = self::TRACKING_CONSENT ? $this->renderAbVariantSnippet() : '';
             if ($abSnippet !== '' && stripos($html, '</head>') !== false) {
                 $html = preg_replace_callback('~</head>~i', static fn() => $abSnippet . '</head>', $html, 1);
             }

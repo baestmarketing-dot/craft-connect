@@ -2,6 +2,8 @@
 
 Verbindet deine Craft-Site mit dem [Deon AI Marketing-OS](https://deon-ai.de): SEO-Audit mit 1-Klick-Fixes, KI-Sichtbarkeits-Tracking (ChatGPT, Google AI Overview & Co.), Besucher-Tracking und automatisches Blog-Publishing.
 
+> Seit 0.25.1 spielt das Plugin **kein Tracking-Skript, keine Section-Tests und keine A/B-Tests** aus: Sie brauchen eine Zustimmung, die es nicht empfangen kann. Die Beschreibungen dazu unten gelten für die Endpoints, nicht für die Ausspielung.
+
 ## Was das Plugin macht
 
 - **SEO-Fixes nativ am Origin** — Title, Meta-Description, Canonical und Schema.org-Markup werden serverseitig ins ausgelieferte HTML geschrieben. Kein Client-Overlay: Googlebot **und** KI-Crawler (GPTBot, ClaudeBot, PerplexityBot) sehen die Optimierungen im rohen HTML.
