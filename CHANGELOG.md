@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.25.1 - 2026-12-31
+
+### Security
+- Der Connection-Key darf eine Env-Variable sein; sie wird jetzt aufgelöst. Ein nicht auflösbarer Verweis gilt nie als Schlüssel. Wer eine Env-Variable eingetragen hat, sollte den Schlüssel erneuern.
+
+### Changed
+- Tracking-Skript, Section-Tests und A/B-Tests werden nicht mehr ausgespielt. Sie laufen erst nach Zustimmung in Seekrise, und die kann dieses Plugin nicht empfangen. Gespeicherte Tests bleiben erhalten.
+
+### Fixed
+- SEO-Titel, Beschreibung, Canonical und Schema erreichen jetzt auch Seiten aus Twig-Vorlagen. **Achtung:** Damit werden gespeicherte Ausgaben sichtbar, auch Schema und Footer-Links.
+- Nach der Einrichtung fehlte das Titelfeld, Artikel ließen sich nicht anlegen. `setup-blog` mit `fix_template: true` repariert schon angelegte Eintragstypen.
+- Texte mit `$` oder `\` und Beschreibungen, die mit einer Ziffer beginnen, werden unverändert ausgegeben.
+
 ## 0.25.0 - 2026-07-28
 
 > Direkte Politur-Anfrage im Anschluss an 0.24.0, noch vor dessen Installation beim Kunden:
